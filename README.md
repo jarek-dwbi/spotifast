@@ -13,6 +13,16 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
+> **This copy of Spotifast** adds Genius and NetEase lyrics with Genius
+> annotations, looping part of a song, profiles, your liked songs by an
+> artist, and lighter redrawing while music plays.
+>
+> **Install on Windows:** open [the latest build](../../releases/tag/latest),
+> download `install.cmd` and double-click it. Spotifast goes into
+> `D:\spotifast\app` with Start menu and desktop shortcuts, and from then on
+> it updates itself every day and at sign-in, only while it is closed. Every
+> push to `main` builds a new version automatically.
+
 <p align="center">
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-1ed760" alt="Built with Rust"></a>
   <a href="https://spotifast.rocks/download/"><img src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-24292f" alt="Linux, macOS, and Windows"></a>

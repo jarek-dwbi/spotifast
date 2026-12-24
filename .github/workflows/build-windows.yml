@@ -1,0 +1,60 @@
+# Builds this copy of Spotifast for Windows on every push and publishes it
+# as the "latest" release, where windows/install.ps1 downloads it from.
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the compiler; rustup installs it here.
+      - name: Rust toolchain
+        run: rustup toolchain install
+
+      # Keeps compiled dependencies between runs, so later builds are much
+      # faster than the first.
+      - uses: Swatinem/rust-cache@v2
+
+      # The same build as on your PC: everything but MilkDrop.
+      - name: Build
+        run: cargo build --release --locked --no-default-features --features soloist-native-audio
+
+      - name: Publish the "latest" release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $exe = "target\release\spotifast.exe"
+          if (-not (Test-Path $exe)) { throw "the build made no spotifast.exe" }
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          Set-Content -Path build.txt -Value "${{ github.sha }}" -NoNewline
+          # The exe goes up before the stamp that announces it, so an update
+          # never finds a stamp without its build.
+          gh release view latest *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create latest --title "Spotifast" --notes "Starting..." --target "${{ github.sha }}"
+          }
+          # The installer names this repository, so it works in any fork.
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          foreach ($name in "install.ps1", "install.cmd") {
+            (Get-Content "windows\$name" -Raw).Replace("__REPO__", "${{ github.repository }}") |
+              Set-Content "dist\$name" -NoNewline
+          }
+          gh release upload latest $exe dist\install.ps1 dist\install.cmd --clobber
+          gh release upload latest build.txt --clobber
+          gh release edit latest --title "Spotifast (build $sha)" `
+            --notes "Built from $sha. To install or update: download install.cmd below and double-click it."
