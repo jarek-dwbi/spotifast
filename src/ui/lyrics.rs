@@ -390,6 +390,30 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     // After a note, the line being sung is shown again at once.
     app.lyrics_line_shown = if reading { None } else { Some(active) };
     resume_after_note(ui, reading);
+    wake_for_next_line(ui, &lyrics, now.playing, now.position_ms);
+}
+
+/// Asks for a frame when the next line starts, so the line being sung lights
+/// up on time without the window redrawing in between.
+fn wake_for_next_line(
+    ui: &egui::Ui,
+    lyrics: &crate::lyrics::Lyrics,
+    playing: bool,
+    position_ms: u32,
+) {
+    if playing
+        && lyrics.synced
+        && let Some(next) = lyrics
+            .lines
+            .iter()
+            .filter_map(|line| line.at_ms)
+            .find(|at| *at > position_ms)
+    {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(u64::from(
+                next - position_ms,
+            )));
+    }
 }
 
 pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
@@ -1076,19 +1100,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         app.actions.push(Action::PauseLyricsFollow);
     }
     resume_after_note(ui, reading);
-    if now.playing
-        && lyrics.synced
-        && let Some(next) = lyrics
-            .lines
-            .iter()
-            .filter_map(|line| line.at_ms)
-            .find(|at| *at > now.position_ms)
-    {
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(u64::from(
-                next - now.position_ms,
-            )));
-    }
+    wake_for_next_line(ui, &lyrics, now.playing, now.position_ms);
 }
 
 #[cfg(test)]

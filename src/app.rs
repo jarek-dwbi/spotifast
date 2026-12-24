@@ -14836,10 +14836,14 @@ impl App {
     /// The soonest that playback, a pending play or polling needs the logic
     /// to run again, if any of them does.
     fn next_pass(&self) -> Option<Duration> {
+        // The player bar's clock shows whole seconds, and its bar moves a few
+        // points a second: one pass when the shown second changes is enough.
+        // It used to be every 250 ms, a full redraw four times a second for
+        // the same picture. Lyrics, loops and animations ask for their own.
         let playing = self
             .now_playing()
-            .is_some_and(|now| now.playing)
-            .then_some(Duration::from_millis(250));
+            .filter(|now| now.playing)
+            .map(|now| until_next_second(now.position_ms));
         let pending = self
             .any_play_pending()
             .then_some(Duration::from_millis(120));
@@ -15081,8 +15085,8 @@ impl App {
     /// How soon the window asks for another frame while signed in.
     ///
     /// API polling already uses 20s during local playback. This only changes
-    /// the UI deadline. While a track is playing, the 250ms progress refresh
-    /// still wins, so the saving is idle-local frames: 4s -> 20s, 80% fewer
+    /// the UI deadline. While a track is playing, the once-a-second progress
+    /// refresh still wins, so the saving is idle-local frames: 4s -> 20s, 80% fewer
     /// wakeups when paused on this device.
     ///
     /// With nobody able to see the window and nothing playing anywhere, the
@@ -15787,6 +15791,14 @@ fn cover_error(locale: Locale, error: &crate::api::client::ApiError) -> String {
 }
 
 mod radio;
+
+/// How long until a song at `position_ms` reaches its next whole second,
+/// when the player bar's clock changes, with a little slack so the pass
+/// lands after the change rather than just before it.
+fn until_next_second(position_ms: u32) -> Duration {
+    const SLACK_MS: u32 = 15;
+    Duration::from_millis(u64::from(1000 - position_ms % 1000 + SLACK_MS))
+}
 
 #[cfg(test)]
 mod tests {
@@ -25112,7 +25124,8 @@ mod tests {
         app.local.playback = Playback::Playing;
         assert_eq!(
             app.headless_wait(),
-            Headless::WaitFor(Duration::from_millis(250))
+            Headless::WaitFor(Duration::from_millis(1015)),
+            "at 0:00, until the clock shows 0:01"
         );
 
         app.settings.milkdrop_open = true;
@@ -28830,8 +28843,8 @@ mod tests {
         let soonest = delays.lock().unwrap().iter().copied().min();
         assert!(
             soonest
-                .is_some_and(|delay| delay > Duration::ZERO && delay <= Duration::from_millis(250)),
-            "a hidden window's logic must wake again within 250 ms while playing, \
+                .is_some_and(|delay| delay > Duration::ZERO && delay <= Duration::from_millis(1015)),
+            "a hidden window's logic must wake again by the next second while playing, \
              without spinning; asked for {soonest:?}"
         );
     }

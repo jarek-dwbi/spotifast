@@ -790,12 +790,24 @@ pub struct LyricsBackdrop {
     uri: Option<String>,
     requested: bool,
     retry_at: Option<Instant>,
+    /// Failed downloads of this song's artwork so far, for the backoff.
+    failures: u32,
     pending: Option<std::sync::mpsc::Receiver<Result<Option<egui::ColorImage>, String>>>,
     texture: Option<egui::TextureHandle>,
 }
 
 /// How long a backdrop whose artwork failed to download waits to ask again.
 const BACKDROP_RETRY: Duration = Duration::from_secs(3);
+/// The longest it waits: offline, or for a link that stays broken, asking
+/// every 3 s would download and redraw forever.
+const BACKDROP_RETRY_MAX: Duration = Duration::from_secs(300);
+
+/// The wait before asking again after `failures` failed downloads in a row:
+/// 3 s, then 6, 12 and so on, up to five minutes.
+fn retry_delay(failures: u32) -> Duration {
+    let doubled = BACKDROP_RETRY.saturating_mul(1 << failures.saturating_sub(1).min(16));
+    doubled.min(BACKDROP_RETRY_MAX)
+}
 
 impl LyricsBackdrop {
     /// The blurred backdrop for `uri`.
@@ -853,8 +865,10 @@ impl LyricsBackdrop {
                 Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
                     self.requested = false;
-                    self.retry_at = Some(Instant::now() + BACKDROP_RETRY);
-                    ctx.request_repaint_after(BACKDROP_RETRY);
+                    self.failures += 1;
+                    let wait = retry_delay(self.failures);
+                    self.retry_at = Some(Instant::now() + wait);
+                    ctx.request_repaint_after(wait);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
@@ -884,6 +898,8 @@ pub struct SoftenedCovers {
     failed: HashSet<String>,
     /// Artwork that could not be read, and when to ask for it again.
     retry_at: HashMap<String, Instant>,
+    /// Failed reads in a row of each such artwork, for the backoff.
+    failures: HashMap<String, u32>,
     ready_tx: std::sync::mpsc::Sender<SoftenedResult>,
     ready_rx: std::sync::mpsc::Receiver<SoftenedResult>,
 }
@@ -896,6 +912,7 @@ impl Default for SoftenedCovers {
             pending: HashSet::new(),
             failed: HashSet::new(),
             retry_at: HashMap::new(),
+            failures: HashMap::new(),
             ready_tx,
             ready_rx,
         }
@@ -909,12 +926,15 @@ impl SoftenedCovers {
             let image = match result {
                 Ok(image) => image,
                 Err(_) => {
-                    self.retry_at
-                        .insert(ready_uri, Instant::now() + BACKDROP_RETRY);
-                    ctx.request_repaint_after(BACKDROP_RETRY);
+                    let failures = self.failures.entry(ready_uri.clone()).or_default();
+                    *failures += 1;
+                    let wait = retry_delay(*failures);
+                    self.retry_at.insert(ready_uri, Instant::now() + wait);
+                    ctx.request_repaint_after(wait);
                     continue;
                 }
             };
+            self.failures.remove(&ready_uri);
             if let Some(image) = image {
                 if self.textures.len() >= HELD_COVERS
                     && let Some(oldest) = self
@@ -1275,6 +1295,13 @@ impl ImageLoader for CoverScaler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_cover_is_asked_for_less_and_less_often() {
+        let waits: Vec<u64> = (1..=10).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(waits, [3, 6, 12, 24, 48, 96, 192, 300, 300, 300]);
+        assert_eq!(retry_delay(u32::MAX), BACKDROP_RETRY_MAX);
+    }
     use std::time::Duration;
 
     async fn serve_artwork(status: &str, bytes: Vec<u8>) -> (String, tokio::task::JoinHandle<()>) {
