@@ -11239,6 +11239,9 @@ impl App {
     fn keep_section_loop(&mut self, ctx: &egui::Context) {
         /// Long enough for the player to report the jump.
         const SETTLE: Duration = Duration::from_millis(800);
+        /// Playing on another device, each jump is a Web API request
+        /// against the account's quota: never more than one this often.
+        const REMOTE_SETTLE: Duration = Duration::from_secs(3);
         let Some(section) = &self.section_loop else {
             return;
         };
@@ -11256,9 +11259,13 @@ impl App {
             return;
         }
         let (start, end) = (section.start_ms, section.end_ms);
+        // A real pass through the part takes its whole length, so a second
+        // jump sooner than half of it can only come from a stale position.
+        let length = Duration::from_millis(u64::from(end.saturating_sub(start)) / 2);
+        let floor = if now.local { SETTLE } else { REMOTE_SETTLE };
         let settled = self
             .section_loop_jumped
-            .is_none_or(|at| at.elapsed() >= SETTLE);
+            .is_none_or(|at| at.elapsed() >= length.max(floor));
         if now.position_ms >= end && settled {
             self.section_loop_jumped = Some(Instant::now());
             self.actions.push(Action::Seek(start));
@@ -28594,6 +28601,15 @@ mod tests {
             app.actions.is_empty(),
             "a report from before the jump must not jump again"
         );
+        // Even a report long past the end can't jump again before half the
+        // part has had time to play.
+        app.section_loop_jumped = Some(Instant::now() - Duration::from_secs(5));
+        app.keep_section_loop(&ctx);
+        assert!(app.actions.is_empty(), "15 s must pass in a 30 s part");
+        app.section_loop_jumped = Some(Instant::now() - Duration::from_secs(16));
+        app.keep_section_loop(&ctx);
+        assert!(matches!(app.actions.as_slice(), [Action::Seek(60_000)]));
+        app.actions.clear();
 
         play(&mut app, "spotify:track:b", 1_000);
         app.keep_section_loop(&ctx);
