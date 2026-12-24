@@ -842,6 +842,18 @@ You can replace it with other text instead.
 If Spotify refuses permission, sign in again and approve image uploads. If you
 use your own Client ID, authorize it again in Settings as well.
 
+## Looping part of a song
+
+To play one part of a song over and over, such as a chorus you are learning,
+choose the loop button in the player bar, next to the lyrics button. Type
+where the part starts and ends, like `1:00` and `1:30`, or choose **Now**
+beside either one to use where the song is, then **Start loop**. The song
+jumps to the start, and every time it reaches the end it goes back. The
+looped part shows on the seek bar, and the button stays highlighted.
+
+Open the button again to change the times (**Update loop**) or to **Stop
+loop**. The loop ends by itself when another song starts.
+
 ## Lyrics
 
 Choose the microphone button in the player bar, or press **L**, to open lyrics.

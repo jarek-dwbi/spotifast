@@ -716,6 +716,11 @@ pub struct App {
     /// has asked about.
     remote_pushed_at: Option<Instant>,
     pub seek_preview: Option<f32>,
+    /// The part of the playing song being looped, if any.
+    pub section_loop: Option<SectionLoop>,
+    /// When the loop last jumped back, so a position report from before
+    /// the jump can't make it jump twice.
+    section_loop_jumped: Option<Instant>,
     pub volume_preview: Option<f32>,
     /// The main window's size, position and maximized state: from the
     /// session file, followed in each logic pass while that window is open,
@@ -1427,6 +1432,8 @@ impl App {
             remote_recheck_at: None,
             remote_pushed_at: None,
             seek_preview: None,
+            section_loop: None,
+            section_loop_jumped: None,
             volume_preview: None,
             window_geometry: fastframe_shell::window::Geometry {
                 size: crate::window::usable_size(session.window_size),
@@ -11198,6 +11205,42 @@ impl App {
         }
     }
 
+    /// Sends playback back to the loop's start once it reaches the end, and
+    /// drops the loop when another song plays.
+    fn keep_section_loop(&mut self, ctx: &egui::Context) {
+        /// Long enough for the player to report the jump.
+        const SETTLE: Duration = Duration::from_millis(800);
+        let Some(section) = &self.section_loop else {
+            return;
+        };
+        let Some(now) = self.now_playing() else {
+            return;
+        };
+        if now.uri != section.uri {
+            if !now.loading && !now.uri.is_empty() {
+                self.section_loop = None;
+                self.section_loop_jumped = None;
+            }
+            return;
+        }
+        if !now.playing {
+            return;
+        }
+        let (start, end) = (section.start_ms, section.end_ms);
+        let settled = self
+            .section_loop_jumped
+            .is_none_or(|at| at.elapsed() >= SETTLE);
+        if now.position_ms >= end && settled {
+            self.section_loop_jumped = Some(Instant::now());
+            self.actions.push(Action::Seek(start));
+            ctx.request_repaint();
+        } else {
+            // Wake up in time for the end even when nothing else draws.
+            let left = end.saturating_sub(now.position_ms).max(50);
+            ctx.request_repaint_after(Duration::from_millis(u64::from(left)));
+        }
+    }
+
     fn seek(&mut self, position_ms: u32) {
         // Dragging the bar under the remembered song moves the point a press
         // of play will resume from; there is no stream to seek yet.
@@ -12840,6 +12883,16 @@ impl App {
                 }
             }
             Action::Seek(position_ms) => self.seek(position_ms),
+            Action::SetSectionLoop(section) => {
+                let start = section.as_ref().map(|section| section.start_ms);
+                self.section_loop = section;
+                self.section_loop_jumped = None;
+                // Starting a loop starts at its beginning, so it is heard
+                // at once rather than after the rest of the song.
+                if let Some(start) = start {
+                    self.seek(start);
+                }
+            }
             Action::SeekBy(offset) => {
                 if let Some(now) = self.now_playing() {
                     let target = (i64::from(now.position_ms) + offset)
@@ -14560,6 +14613,7 @@ impl App {
         #[cfg(target_os = "macos")]
         self.handle_notch_commands();
         self.tick(ctx);
+        self.keep_section_loop(ctx);
         self.note_listening();
         // MilkDrop runs in a child process and can outlive the main window.
         // Poll it before applying actions because its keys produce actions.
@@ -28446,6 +28500,65 @@ mod tests {
                 app.backend.shutdown();
             }
         }
+    }
+
+    #[test]
+    fn a_section_loop_jumps_back_at_its_end_and_ends_with_the_song() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        let play = |app: &mut App, uri: &str, position_ms: u32| {
+            app.local.track = Some(crate::player::LocalTrack {
+                uri: uri.into(),
+                title: "Song".into(),
+                duration_ms: 200_000,
+                ..Default::default()
+            });
+            app.local.playback = Playback::Playing;
+            app.local.position_ms = position_ms;
+            app.local.position_at = None;
+            app.refresh_frame_now();
+        };
+        play(&mut app, "spotify:track:a", 61_000);
+        app.section_loop = SectionLoop::new("spotify:track:a", 60_000, 90_000, 200_000);
+        app.keep_section_loop(&ctx);
+        assert!(app.actions.is_empty(), "inside the part, nothing to do");
+
+        play(&mut app, "spotify:track:a", 90_100);
+        app.keep_section_loop(&ctx);
+        assert!(matches!(app.actions.as_slice(), [Action::Seek(60_000)]));
+        app.actions.clear();
+        app.keep_section_loop(&ctx);
+        assert!(
+            app.actions.is_empty(),
+            "a report from before the jump must not jump again"
+        );
+
+        play(&mut app, "spotify:track:b", 1_000);
+        app.keep_section_loop(&ctx);
+        assert!(app.actions.is_empty());
+        assert_eq!(app.section_loop, None, "another song ends the loop");
+    }
+
+    #[test]
+    fn starting_a_section_loop_plays_from_its_start() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:a".into(),
+            duration_ms: 200_000,
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.refresh_frame_now();
+        let section = SectionLoop::new("spotify:track:a", 60_000, 90_000, 200_000);
+        app.apply(Action::SetSectionLoop(section.clone()), &ctx);
+        assert_eq!(app.section_loop, section);
+        assert_eq!(
+            app.pending_local_position.map(|(position, _)| position),
+            Some(60_000)
+        );
+        app.apply(Action::SetSectionLoop(None), &ctx);
+        assert_eq!(app.section_loop, None);
     }
 
     #[test]

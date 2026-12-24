@@ -1123,6 +1123,52 @@ pub struct Toast {
     pub created: Instant,
 }
 
+/// A part of one song that plays over and over: when playback reaches
+/// `end_ms`, it goes back to `start_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectionLoop {
+    pub uri: String,
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+impl SectionLoop {
+    /// The shortest part worth looping: anything shorter would stutter.
+    pub const MIN_LENGTH_MS: u32 = 1_000;
+
+    /// A loop of `start_ms` to `end_ms` in a song of `duration_ms`, kept
+    /// clear of the song's last moment so it never runs into the next song.
+    /// `None` when the part is too short or starts past the end.
+    pub fn new(uri: &str, start_ms: u32, end_ms: u32, duration_ms: u32) -> Option<Self> {
+        const CLEAR_OF_END_MS: u32 = 750;
+        let end_ms = if duration_ms > 0 {
+            end_ms.min(duration_ms.saturating_sub(CLEAR_OF_END_MS))
+        } else {
+            end_ms
+        };
+        (end_ms >= start_ms.saturating_add(Self::MIN_LENGTH_MS)).then(|| Self {
+            uri: uri.to_string(),
+            start_ms,
+            end_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+mod section_loop_tests {
+    use super::SectionLoop;
+
+    #[test]
+    fn a_loop_needs_a_second_and_stays_clear_of_the_song_s_end() {
+        let section = SectionLoop::new("u", 60_000, 90_000, 200_000).unwrap();
+        assert_eq!((section.start_ms, section.end_ms), (60_000, 90_000));
+        assert_eq!(SectionLoop::new("u", 60_000, 60_500, 200_000), None);
+        assert_eq!(SectionLoop::new("u", 90_000, 60_000, 200_000), None);
+        let tail = SectionLoop::new("u", 190_000, 200_000, 200_000).unwrap();
+        assert_eq!(tail.end_ms, 199_250, "never runs into the next song");
+    }
+}
+
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -1181,6 +1227,8 @@ pub enum Action {
     Previous,
     Seek(u32),
     SeekBy(i64),
+    /// Play one part of the song over and over, or stop doing so.
+    SetSectionLoop(Option<SectionLoop>),
     SetVolume(u8),
     /// Preview volume locally during a drag; send it to Spotify on release.
     PreviewVolume(u8),

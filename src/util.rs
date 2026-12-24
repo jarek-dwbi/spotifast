@@ -17,6 +17,35 @@ pub fn format_duration_ms(ms: u32) -> String {
     }
 }
 
+/// A time typed as `1:30`, `01:30.5`, `1:02:03` or plain seconds (`90`),
+/// in milliseconds. `None` for anything else.
+pub fn parse_clock(text: &str) -> Option<u32> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() > 3 || parts.iter().any(|part| part.trim().is_empty()) {
+        return None;
+    }
+    let (whole, seconds) = parts.split_at(parts.len() - 1);
+    let seconds: f64 = seconds[0].trim().parse().ok()?;
+    if !seconds.is_finite() || seconds < 0.0 || (!whole.is_empty() && seconds >= 60.0) {
+        return None;
+    }
+    let mut total = 0u64;
+    for (index, part) in whole.iter().enumerate() {
+        let value: u64 = part.trim().parse().ok()?;
+        // Minutes under hours stay below 60.
+        if index > 0 && value >= 60 {
+            return None;
+        }
+        total = total * 60 + value;
+    }
+    let ms = total as f64 * 60_000.0 + seconds * 1000.0;
+    (ms <= f64::from(u32::MAX)).then_some(ms.round() as u32)
+}
+
 /// `2 hr 13 min` for playlist totals, `45 min 12 sec` under an hour.
 pub fn format_total_ms(locale: Locale, ms: u64) -> String {
     let total = ms / 1000;
@@ -698,5 +727,28 @@ mod tests {
             html_links(spoofed).1,
             [(0..1, "spotify:playlist:pl1".to_string())]
         );
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::parse_clock;
+
+    #[test]
+    fn typed_times_read_as_milliseconds() {
+        assert_eq!(parse_clock("1:30"), Some(90_000));
+        assert_eq!(parse_clock(" 01:30.5 "), Some(90_500));
+        assert_eq!(parse_clock("90"), Some(90_000));
+        assert_eq!(parse_clock("1:02:03"), Some(3_723_000));
+        assert_eq!(parse_clock("0:00"), Some(0));
+    }
+
+    #[test]
+    fn anything_else_is_no_time() {
+        for text in [
+            "", "1:", ":30", "1:60", "1:75:00", "abc", "-5", "1:2:3:4", "NaN",
+        ] {
+            assert_eq!(parse_clock(text), None, "{text:?}");
+        }
     }
 }

@@ -4,7 +4,7 @@ use egui::{Align, Color32, Frame, Layout, Margin, Rect, Sense, UiBuilder, Vec2, 
 
 use crate::app::{App, NowPlaying};
 use crate::i18n::gettext;
-use crate::model::{Action, DragTrack, Page};
+use crate::model::{Action, DragTrack, Page, SectionLoop};
 use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
 use crate::util;
@@ -18,6 +18,10 @@ const TINT_FADE_SECONDS: f32 = 0.45;
 const TINT_SESSION_ID: &str = "player-bar-tint-session";
 /// The playlist checklist a liked song's heart opens.
 const LIKED_POPUP_ID: &str = "player-bar-liked-playlists";
+/// The popup where a part of the song is chosen to loop.
+const LOOP_POPUP_ID: &str = "player-bar-section-loop";
+/// How long a new loop runs when only its start is chosen.
+const DEFAULT_LOOP_MS: u32 = 30_000;
 /// How strongly the visualizer shows through behind the controls: the
 /// spectrum's bars fade from their foot to their top, with a glow around
 /// them, a brighter cap above, and a pulse along the foot with the bass.
@@ -931,6 +935,12 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         }
         SliderEvent::None => {}
     }
+    if let (Some(now), Some(section)) = (now, &app.section_loop)
+        && section.uri == now.uri
+        && duration > 0
+    {
+        paint_loop_marks(ui, &palette, slider_rect, section, duration);
+    }
     ui.painter().text(
         pos2(slider_left + slider_width + 8.0, row_cy),
         egui::Align2::LEFT_CENTER,
@@ -1102,9 +1112,17 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
-    // The Listening activity button is the first to go in a narrow window,
-    // so it never crowds the transport.
-    let left = ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD);
+    // The loop and Listening activity buttons give way in a narrow window,
+    // Listening activity first, so they never crowd the transport.
+    let next_left = |ui: &egui::Ui| {
+        ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD)
+    };
+    if next_left(ui) - transport_right >= TRANSPORT_GAP {
+        section_loop_button(app, ui, now);
+    } else {
+        return;
+    }
+    let left = next_left(ui);
     if left - transport_right >= TRANSPORT_GAP
         && theme::icon_button(
             ui,
@@ -1121,6 +1139,201 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
         .clicked()
     {
         app.actions.push(Action::ToggleFriendsPanel);
+    }
+}
+
+/// Shows the looped part on the seek bar: a band over the track between
+/// two upright ticks.
+fn paint_loop_marks(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    track: Rect,
+    section: &SectionLoop,
+    duration: u32,
+) {
+    let x = |ms: u32| track.left() + track.width() * (ms as f32 / duration as f32).clamp(0.0, 1.0);
+    let (left, right) = (x(section.start_ms), x(section.end_ms));
+    let y = track.center().y;
+    ui.painter().rect_filled(
+        Rect::from_min_max(pos2(left, y - 2.0), pos2(right, y + 2.0)),
+        2.0,
+        palette.accent.gamma_multiply(0.45),
+    );
+    for at in [left, right] {
+        ui.painter().rect_filled(
+            Rect::from_center_size(pos2(at, y), vec2(2.0, 10.0)),
+            1.0,
+            palette.accent,
+        );
+    }
+}
+
+/// What the loop popup holds while it is open: the two times as typed.
+#[derive(Clone, Debug)]
+struct LoopDraft {
+    uri: String,
+    from: String,
+    to: String,
+}
+
+/// The button that loops a part of the song, and its popup: the part's
+/// start and end, each typed or taken from where the song is now.
+fn section_loop_button(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>) {
+    let palette = app.palette;
+    let looping = now
+        .zip(app.section_loop.as_ref())
+        .filter(|(now, section)| section.uri == now.uri);
+    let tip = match looping {
+        Some((_, section)) => gettext(app.locale, "Looping {from} to {to}")
+            .replace("{from}", &util::format_duration_ms(section.start_ms))
+            .replace("{to}", &util::format_duration_ms(section.end_ms)),
+        None => gettext(app.locale, "Loop a part of the song").into_owned(),
+    };
+    let enabled = now.is_some_and(|now| now.duration_ms > 0 && !now.is_episode);
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            theme::icon_button(
+                ui,
+                Icon::LoopSection,
+                18.0,
+                if looping.is_some() {
+                    palette.accent
+                } else {
+                    palette.secondary
+                },
+                palette.text,
+                &tip,
+            )
+        })
+        .inner;
+    let Some(now) = now.filter(|_| enabled) else {
+        return;
+    };
+    let popup_id = egui::Id::new(LOOP_POPUP_ID);
+    let draft_id = popup_id.with("draft");
+    let shown = egui::Popup::menu(&response)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .frame(super::widgets::menu_frame(&palette))
+        .show(|ui| {
+            ui.set_min_width(230.0);
+            ui.set_max_width(250.0);
+            let mut draft = ui
+                .data(|data| data.get_temp::<LoopDraft>(draft_id))
+                .filter(|draft| draft.uri == now.uri)
+                .unwrap_or_else(|| {
+                    let (from, to) = match looping {
+                        Some((_, section)) => (section.start_ms, section.end_ms),
+                        None => (
+                            now.position_ms,
+                            now.position_ms
+                                .saturating_add(DEFAULT_LOOP_MS)
+                                .min(now.duration_ms),
+                        ),
+                    };
+                    LoopDraft {
+                        uri: now.uri.clone(),
+                        from: util::format_duration_ms(from),
+                        to: util::format_duration_ms(to),
+                    }
+                });
+            ui.add_space(2.0);
+            theme::text(
+                ui,
+                gettext(app.locale, "Loop a part of the song"),
+                theme::semibold(13.0),
+                palette.text,
+            );
+            ui.add_space(6.0);
+            let now_label = gettext(app.locale, "Now");
+            for (label, text) in [
+                (gettext(app.locale, "From"), &mut draft.from),
+                (gettext(app.locale, "To"), &mut draft.to),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        vec2(44.0, 24.0),
+                        egui::Label::new(
+                            egui::RichText::new(label.as_ref())
+                                .font(theme::regular(13.0))
+                                .color(palette.secondary),
+                        ),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(text)
+                            .desired_width(70.0)
+                            .hint_text("1:30"),
+                    );
+                    if theme::pill_button(ui, &palette, &now_label, false)
+                        .on_hover_text(gettext(app.locale, "Use where the song is now"))
+                        .clicked()
+                    {
+                        *text = util::format_duration_ms(now.position_ms);
+                    }
+                });
+            }
+            let from = util::parse_clock(&draft.from);
+            let to = util::parse_clock(&draft.to);
+            let section = from
+                .zip(to)
+                .filter(|(from, _)| *from < now.duration_ms)
+                .and_then(|(from, to)| SectionLoop::new(&now.uri, from, to, now.duration_ms));
+            ui.add_space(4.0);
+            if section.is_none() {
+                let problem = if from.is_none() || to.is_none() {
+                    gettext(app.locale, "Type times like 1:30.")
+                } else {
+                    gettext(
+                        app.locale,
+                        "The end must come at least a second after the start, within the song.",
+                    )
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(problem.as_ref())
+                            .font(theme::regular(12.0))
+                            .color(palette.secondary),
+                    )
+                    .wrap(),
+                );
+            }
+            super::widgets::menu_separator(ui, &palette);
+            let mut close = false;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let start = ui.add_enabled_ui(section.is_some(), |ui| {
+                    theme::pill_button(
+                        ui,
+                        &palette,
+                        &if looping.is_some() {
+                            gettext(app.locale, "Update loop")
+                        } else {
+                            gettext(app.locale, "Start loop")
+                        },
+                        true,
+                    )
+                });
+                if start.inner.clicked()
+                    && let Some(section) = section.clone()
+                {
+                    app.actions.push(Action::SetSectionLoop(Some(section)));
+                    close = true;
+                }
+                if looping.is_some()
+                    && theme::pill_button(ui, &palette, &gettext(app.locale, "Stop loop"), false)
+                        .clicked()
+                {
+                    app.actions.push(Action::SetSectionLoop(None));
+                    close = true;
+                }
+            });
+            ui.data_mut(|data| data.insert_temp(draft_id, draft));
+            if close {
+                ui.close();
+            }
+        });
+    // Each opening starts from the playing song's loop or position.
+    if shown.is_none() {
+        ui.data_mut(|data| data.remove::<LoopDraft>(draft_id));
     }
 }
 

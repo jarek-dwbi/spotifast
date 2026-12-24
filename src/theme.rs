@@ -492,6 +492,7 @@ fastframe_icons::icons! {
         Loader => "loader-circle",
         Lock => lucide "lock",
         LogOut => lucide "log-out",
+        LoopSection => "loop-section",
         Mic => lucide "mic",
         Minus => lucide "minus",
         Monitor => lucide "monitor",
