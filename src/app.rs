@@ -11263,13 +11263,18 @@ impl App {
         // jump sooner than half of it can only come from a stale position.
         let length = Duration::from_millis(u64::from(end.saturating_sub(start)) / 2);
         let floor = if now.local { SETTLE } else { REMOTE_SETTLE };
-        let settled = self
+        let wait = self
             .section_loop_jumped
-            .is_none_or(|at| at.elapsed() >= length.max(floor));
-        if now.position_ms >= end && settled {
+            .map(|at| length.max(floor).saturating_sub(at.elapsed()))
+            .unwrap_or_default();
+        if now.position_ms >= end && wait.is_zero() {
             self.section_loop_jumped = Some(Instant::now());
             self.actions.push(Action::Seek(start));
             ctx.request_repaint();
+        } else if now.position_ms >= end {
+            // Past the end but too soon after the last jump: wake once when
+            // the wait is over, not every few milliseconds until then.
+            ctx.request_repaint_after(wait);
         } else {
             // Wake up in time for the end even when nothing else draws.
             let left = end.saturating_sub(now.position_ms).max(50);

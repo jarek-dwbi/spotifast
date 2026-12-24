@@ -51,6 +51,20 @@ fn reading_note(ui: &egui::Ui) -> bool {
         .unwrap_or(false)
 }
 
+/// After drawing: when a note was read last frame and no line is hovered
+/// now, one more frame lets following resume at once. Only that one frame
+/// is asked for, never one per frame.
+fn resume_after_note(ui: &egui::Ui, was_reading: bool) {
+    let id = egui::Id::new(READING_NOTE_ID);
+    let still = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(id))
+        .unwrap_or(false);
+    if was_reading && !still {
+        ui.ctx().request_repaint();
+    }
+}
+
 /// A line Genius explains is underlined faintly, and its note shows on
 /// hover, as on Genius.
 fn with_note(
@@ -62,12 +76,12 @@ fn with_note(
     let Some(note) = &line.note else {
         return response;
     };
+    // No frame is asked for here: the pointer leaving is itself an input
+    // event that draws the next frame, and asking for one every frame
+    // while the pointer rests on a line redrew the window nonstop.
     if response.hovered() {
         ui.ctx()
             .data_mut(|data| data.insert_temp(egui::Id::new(READING_NOTE_ID), true));
-        // Ask for the next frame, so following resumes as soon as the
-        // pointer leaves even when nothing else is drawing.
-        ui.ctx().request_repaint();
     }
     let rect = response.rect;
     ui.painter().hline(
@@ -375,6 +389,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     }
     // After a note, the line being sung is shown again at once.
     app.lyrics_line_shown = if reading { None } else { Some(active) };
+    resume_after_note(ui, reading);
 }
 
 pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
@@ -1060,6 +1075,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     if manual_scroll && app.lyrics_following {
         app.actions.push(Action::PauseLyricsFollow);
     }
+    resume_after_note(ui, reading);
     if now.playing
         && lyrics.synced
         && let Some(next) = lyrics
@@ -1078,6 +1094,56 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::{fullscreen_content_width, preferred_backdrop_art};
+
+    /// Resting the pointer on an annotated line must not redraw the window
+    /// nonstop (it once asked for a frame every frame, six times the work).
+    #[test]
+    fn a_resting_pointer_on_a_note_asks_for_no_frames() {
+        let ctx = egui::Context::default();
+        let line = crate::lyrics::Line {
+            at_ms: Some(0),
+            text: "A line with a note".into(),
+            note: Some("What it means.".into()),
+        };
+        let mut hovered = false;
+        let frame = |events: Vec<egui::Event>, hovered: &mut bool| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 200.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response =
+                        ui.add(egui::Label::new("A line with a note").sense(egui::Sense::hover()));
+                    let response = super::with_note(ui, response, &line, egui::Color32::GRAY);
+                    *hovered = response.hovered();
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .viewport_output
+                .values()
+                .map(|viewport| viewport.repaint_delay)
+                .min()
+                .unwrap_or(std::time::Duration::MAX)
+        };
+        let at = egui::pos2(20.0, 10.0);
+        frame(vec![egui::Event::PointerMoved(at)], &mut hovered);
+        // Settle the frames the move itself asks for.
+        for _ in 0..3 {
+            frame(Vec::new(), &mut hovered);
+        }
+        let delay = frame(Vec::new(), &mut hovered);
+        assert!(hovered, "the pointer rests on the line");
+        assert!(
+            delay > std::time::Duration::ZERO,
+            "a resting pointer must not ask for the next frame at once"
+        );
+    }
 
     #[test]
     fn fullscreen_backdrop_prefers_small_art_with_large_art_as_fallback() {
