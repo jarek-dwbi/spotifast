@@ -1112,33 +1112,33 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
-    // The loop and Listening activity buttons give way in a narrow window,
-    // Listening activity first, so they never crowd the transport.
+    // Listening activity, then the loop, give way in a narrow window, the
+    // loop first: Listening activity keeps the place it always had, and
+    // neither crowds the transport.
     let next_left = |ui: &egui::Ui| {
         ui.min_rect().left() - ui.spacing().item_spacing.x - (18.0 + theme::ICON_BUTTON_PAD)
     };
-    if next_left(ui) - transport_right >= TRANSPORT_GAP {
-        section_loop_button(app, ui, now);
-    } else {
+    if next_left(ui) - transport_right < TRANSPORT_GAP {
         return;
     }
-    let left = next_left(ui);
-    if left - transport_right >= TRANSPORT_GAP
-        && theme::icon_button(
-            ui,
-            Icon::Users,
-            18.0,
-            if app.show_friends_panel {
-                palette.accent
-            } else {
-                palette.secondary
-            },
-            palette.text,
-            &gettext(app.locale, "Listening activity"),
-        )
-        .clicked()
+    if theme::icon_button(
+        ui,
+        Icon::Users,
+        18.0,
+        if app.show_friends_panel {
+            palette.accent
+        } else {
+            palette.secondary
+        },
+        palette.text,
+        &gettext(app.locale, "Listening activity"),
+    )
+    .clicked()
     {
         app.actions.push(Action::ToggleFriendsPanel);
+    }
+    if next_left(ui) - transport_right >= TRANSPORT_GAP {
+        section_loop_button(app, ui, now);
     }
 }
 
