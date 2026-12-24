@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 mod genius;
+mod netease;
 
 const API: &str = "https://lrclib.net/api";
 /// Lyrics do not change; a cached answer is good for this long.
@@ -52,6 +53,9 @@ pub struct Line {
     /// When the line starts; `None` in lyrics that carry no timing.
     pub at_ms: Option<u32>,
     pub text: String,
+    /// What Genius's annotation says about this line, shown on hover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +65,10 @@ pub struct Lyrics {
     pub synced: bool,
     /// The database knows there are no words.
     pub instrumental: bool,
+    /// The times are a guess from the length of the song and of each line,
+    /// not a transcription's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub estimated: bool,
 }
 
 impl Lyrics {
@@ -102,6 +110,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
             Some(Line {
                 at_ms,
                 text: text.to_string(),
+                note: None,
             })
         })
         .collect();
@@ -113,6 +122,7 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
         lines,
         synced,
         instrumental: false,
+        estimated: false,
     })
 }
 
@@ -145,22 +155,175 @@ pub fn previously_found(path: &Path) -> Option<Lyrics> {
     read_cache_contents(path).flatten()
 }
 
-/// Fetches lyrics for `query`, using the disk cache when available: LRCLIB
-/// first, then Genius when LRCLIB has no words. Genius only ever adds an
-/// answer; when it has none, LRCLIB's answer (or error) stands.
+/// Fetches lyrics for `query`, using the disk cache when available.
+///
+/// LRCLIB comes first. When it has no timed lyrics, NetEase is asked for
+/// some. When nobody has timing, the plain words (LRCLIB's, else Genius's)
+/// get times estimated from the song's length, marked as such. NetEase and
+/// Genius only ever add an answer: when they have none, LRCLIB's answer (or
+/// error) stands.
 pub async fn fetch(
     http: &reqwest::Client,
     cache_dir: &Path,
     query: &Query,
 ) -> Result<Option<Lyrics>> {
     let lrclib = fetch_from(http, API, cache_dir, query).await;
-    if matches!(lrclib, Ok(Some(_))) {
+    if let Ok(Some(found)) = &lrclib
+        && (found.synced || found.instrumental)
+    {
         return lrclib;
     }
-    match genius::fetch(http, genius::SITE, cache_dir, query).await {
-        Some(found) => Ok(Some(found)),
+    if let Some(timed) = netease::fetch(http, netease::SITE, cache_dir, query).await {
+        return Ok(Some(timed));
+    }
+    let words = match &lrclib {
+        Ok(Some(plain)) => Some(plain.clone()),
+        _ => genius::fetch(http, genius::SITE, cache_dir, query).await,
+    };
+    match words {
+        Some(words) => Ok(Some(estimate_timing(words, query.duration_ms))),
         None => lrclib,
     }
+}
+
+/// `lyrics` with Genius's annotations on the lines they explain. Lyrics
+/// come back unchanged when Genius has none or cannot be reached.
+pub async fn annotate(
+    http: &reqwest::Client,
+    cache_dir: &Path,
+    query: &Query,
+    lyrics: Lyrics,
+) -> Lyrics {
+    if lyrics.instrumental || lyrics.lines.is_empty() {
+        return lyrics;
+    }
+    let notes = genius::notes(http, genius::SITE, cache_dir, query).await;
+    attach_notes(lyrics, &notes)
+}
+
+/// The longest note shown on hover; Genius's longest run to essays.
+const MAX_NOTE_CHARS: usize = 700;
+
+/// Puts each note on the lines its fragment covers, wherever those lines
+/// are sung: Genius explains a chorus once, and the note belongs to every
+/// time it comes back. A line keeps the first note that reaches it.
+fn attach_notes(mut lyrics: Lyrics, notes: &[genius::Note]) -> Lyrics {
+    let normalized: Vec<String> = lyrics
+        .lines
+        .iter()
+        .map(|line| normalize(&line.text))
+        .collect();
+    for note in notes {
+        let fragment: Vec<String> = note
+            .fragment
+            .lines()
+            .map(normalize)
+            .filter(|line| !line.is_empty())
+            .collect();
+        let text = shorten(note.text.trim(), MAX_NOTE_CHARS);
+        if fragment.is_empty() || text.is_empty() {
+            continue;
+        }
+        let mut index = 0;
+        while index < normalized.len() {
+            let Some(covered) = covers(&normalized[index..], &fragment) else {
+                index += 1;
+                continue;
+            };
+            for line in &mut lyrics.lines[index..index + covered] {
+                if line.note.is_none() && !line.text.trim().is_empty() {
+                    line.note = Some(text.clone());
+                }
+            }
+            index += covered.max(1);
+        }
+    }
+    lyrics
+}
+
+/// How many of `lines` (blank ones included) the fragment's lines run over
+/// when they start at the first of them, or `None` when they do not.
+fn covers(lines: &[String], fragment: &[String]) -> Option<usize> {
+    let mut wanted = fragment.iter().peekable();
+    let mut used = 0;
+    for line in lines {
+        let Some(part) = wanted.peek() else {
+            break;
+        };
+        used += 1;
+        if line.is_empty() {
+            if used == 1 {
+                return None;
+            }
+            continue;
+        }
+        if !same_words(line, part) {
+            return None;
+        }
+        wanted.next();
+    }
+    wanted.peek().is_none().then_some(used)
+}
+
+/// Whether a lyric line and a fragment line are the same words. A fragment
+/// may start or end inside a line, so one may hold the other, but only when
+/// the shorter is long enough to mean something.
+fn same_words(line: &str, part: &str) -> bool {
+    const MIN_PARTIAL: usize = 10;
+    line == part
+        || (part.len() >= MIN_PARTIAL && line.contains(part))
+        || (line.len() >= MIN_PARTIAL && part.contains(line))
+}
+
+fn shorten(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max_chars).collect();
+    let cut = cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head);
+    format!("{}\u{2026}", cut.trim_end())
+}
+
+/// Where words usually start and stop, at most, in a song: an intro and an
+/// outro without singing.
+const MAX_EDGE_MS: u32 = 15_000;
+const EDGE_SHARE: f64 = 0.08;
+/// A blank line between verses counts as this many characters of singing:
+/// a breath, or a short instrumental break.
+const VERSE_BREAK_WEIGHT: f64 = 40.0;
+/// A short line still takes a moment to sing.
+const MIN_LINE_WEIGHT: f64 = 12.0;
+
+/// Gives plain `lyrics` times spread over the song by how long each line
+/// is, so the panel can follow along. Timed lyrics, instrumentals and songs
+/// of unknown length come back as they are.
+pub fn estimate_timing(mut lyrics: Lyrics, duration_ms: u32) -> Lyrics {
+    if lyrics.synced || lyrics.instrumental || lyrics.lines.is_empty() || duration_ms == 0 {
+        return lyrics;
+    }
+    let weights: Vec<f64> = lyrics
+        .lines
+        .iter()
+        .map(|line| {
+            let chars = line.text.trim().chars().count() as f64;
+            if chars == 0.0 {
+                VERSE_BREAK_WEIGHT
+            } else {
+                chars.max(MIN_LINE_WEIGHT)
+            }
+        })
+        .collect();
+    let total: f64 = weights.iter().sum();
+    let edge = (f64::from(duration_ms) * EDGE_SHARE).min(f64::from(MAX_EDGE_MS));
+    let span = f64::from(duration_ms) - 2.0 * edge;
+    let mut elapsed = 0.0;
+    for (line, weight) in lyrics.lines.iter_mut().zip(&weights) {
+        line.at_ms = Some((edge + span * elapsed / total) as u32);
+        elapsed += weight;
+    }
+    lyrics.synced = true;
+    lyrics.estimated = true;
+    lyrics
 }
 
 async fn fetch_from(
@@ -371,6 +534,7 @@ impl Record {
                     lines,
                     synced: true,
                     instrumental: false,
+                    estimated: false,
                 });
             }
         }
@@ -381,10 +545,12 @@ impl Record {
                 .map(|line| Line {
                     at_ms: None,
                     text: line.trim_end().to_string(),
+                    note: None,
                 })
                 .collect(),
             synced: false,
             instrumental: false,
+            estimated: false,
         })
     }
 }
@@ -669,6 +835,7 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
             lines: timed,
             synced: true,
             instrumental: false,
+            estimated: false,
         });
     }
     Some(Lyrics {
@@ -678,10 +845,12 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
             .map(|line| Line {
                 at_ms: None,
                 text: line.trim_end().to_string(),
+                note: None,
             })
             .collect(),
         synced: false,
         instrumental: false,
+        estimated: false,
     })
 }
 
@@ -707,6 +876,7 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
             lines.push(Line {
                 at_ms: Some(at_ms),
                 text: body.to_string(),
+                note: None,
             });
         }
     }
@@ -1075,6 +1245,7 @@ mod tests {
             lines: parse_lrc("[00:05]a\n[00:10]b\n[00:15]c"),
             synced: true,
             instrumental: false,
+            estimated: false,
         };
         assert_eq!(lyrics.active_line(0), None);
         assert_eq!(lyrics.active_line(5_000), Some(0));
@@ -1084,6 +1255,7 @@ mod tests {
             lines: vec![Line::default()],
             synced: false,
             instrumental: false,
+            estimated: false,
         };
         assert_eq!(plain.active_line(5_000), None);
     }
@@ -1100,5 +1272,101 @@ mod tests {
         assert_eq!(plain.lines.len(), 1);
         let nothing = Record::default();
         assert!(nothing.lyrics().is_none());
+    }
+
+    fn plain(lines: &[&str]) -> Lyrics {
+        Lyrics {
+            lines: lines
+                .iter()
+                .map(|text| Line {
+                    at_ms: None,
+                    text: (*text).to_string(),
+                    note: None,
+                })
+                .collect(),
+            ..Lyrics::default()
+        }
+    }
+
+    #[test]
+    fn plain_words_get_times_in_order_inside_the_song() {
+        let lyrics = estimate_timing(
+            plain(&[
+                "A short one",
+                "A much longer line than the first one was",
+                "",
+                "Next verse",
+            ]),
+            200_000,
+        );
+        assert!(lyrics.synced && lyrics.estimated);
+        let times: Vec<u32> = lyrics
+            .lines
+            .iter()
+            .map(|line| line.at_ms.unwrap())
+            .collect();
+        assert_eq!(times[0], 15_000, "after an intro");
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(times[3] < 185_000, "before the outro");
+        // The long line takes longer than the short one.
+        assert!(times[2] - times[1] > times[1] - times[0]);
+        assert_eq!(lyrics.active_line(16_000), Some(0));
+    }
+
+    #[test]
+    fn timed_lyrics_and_unknown_lengths_keep_their_times() {
+        let timed = from_text("[00:01.00] A line").unwrap();
+        assert_eq!(estimate_timing(timed.clone(), 200_000), timed);
+        let words = plain(&["A line"]);
+        assert_eq!(estimate_timing(words.clone(), 0), words);
+    }
+
+    #[test]
+    fn a_note_reaches_every_time_its_lines_are_sung() {
+        let lyrics = plain(&[
+            "Verse words here",
+            "We will rock you now",
+            "Yes we really will",
+            "",
+            "Other words",
+            "We will rock you now",
+            "Yes we really will",
+            "Ok",
+        ]);
+        let notes = [
+            genius::Note {
+                fragment: "We will rock you now\nYes we really will".into(),
+                text: "About the chorus.".into(),
+            },
+            genius::Note {
+                fragment: "Ok".into(),
+                text: "Short.".into(),
+            },
+        ];
+        let noted = attach_notes(lyrics, &notes);
+        let has: Vec<bool> = noted.lines.iter().map(|line| line.note.is_some()).collect();
+        assert_eq!(has, [false, true, true, false, false, true, true, true]);
+        assert_eq!(noted.lines[5].note.as_deref(), Some("About the chorus."));
+    }
+
+    #[test]
+    fn a_short_line_does_not_borrow_a_longer_fragment_s_note() {
+        let lyrics = plain(&["Oh", "Something else entirely"]);
+        let notes = [genius::Note {
+            fragment: "Oh what a night it was".into(),
+            text: "Note.".into(),
+        }];
+        assert!(
+            attach_notes(lyrics, &notes)
+                .lines
+                .iter()
+                .all(|line| line.note.is_none())
+        );
+    }
+
+    #[test]
+    fn a_long_note_is_cut_at_a_word() {
+        assert_eq!(shorten("one two three", 9), "one two\u{2026}");
+        assert_eq!(shorten("short", 9), "short");
     }
 }

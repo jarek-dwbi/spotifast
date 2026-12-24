@@ -36,6 +36,44 @@ fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
 }
 
+/// Widest a Genius note's hover card grows before it wraps.
+const NOTE_WIDTH: f32 = 340.0;
+
+/// A line Genius explains is underlined faintly, and its note shows on
+/// hover, as on Genius.
+fn with_note(
+    ui: &egui::Ui,
+    response: egui::Response,
+    line: &crate::lyrics::Line,
+    mark: Color32,
+) -> egui::Response {
+    let Some(note) = &line.note else {
+        return response;
+    };
+    let rect = response.rect;
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom() + 1.0,
+        egui::Stroke::new(1.0, mark.gamma_multiply(0.7)),
+    );
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(NOTE_WIDTH);
+        ui.label(egui::RichText::new("Genius").small().strong());
+        ui.label(note);
+    })
+}
+
+/// Says the times were guessed, so a line lit early or late is no surprise.
+fn estimated_caption(ui: &mut egui::Ui, app: &App, size: f32, color: Color32) {
+    theme::text(
+        ui,
+        gettext(app.locale, "Timing is estimated"),
+        theme::regular(size),
+        color,
+    );
+    ui.add_space(LINE_GAP);
+}
+
 pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fit = super::yielding_panel(
@@ -229,6 +267,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 );
             }
             ui.add_space(12.0);
+            if lyrics.estimated {
+                estimated_caption(ui, app, 12.0, palette.secondary);
+            }
             for (index, line) in lyrics.lines.iter().enumerate() {
                 let is_active = active == Some(index);
                 let lit = ui.ctx().animate_bool_with_time(
@@ -271,6 +312,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                     )
                 };
                 crate::autoscroll::row(ui, &response);
+                let response = with_note(ui, response, line, palette.secondary);
                 let rect = response.rect;
                 if lyrics.synced
                     && response.clicked()
@@ -912,6 +954,9 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 (12.0, 60.0)
             };
             ui.add_space(padding);
+            if lyrics.estimated {
+                estimated_caption(ui, app, 14.0, palette.text.gamma_multiply(0.6));
+            }
             for (index, line) in lyrics.lines.iter().enumerate() {
                 let is_active = active == Some(index);
                 let lit = ui.ctx().animate_bool_with_time(
@@ -952,6 +997,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                         ui.add(egui::Label::new(galley).sense(sense))
                     })
                     .inner;
+                let response = with_note(ui, response, line, palette.text.gamma_multiply(0.5));
                 let rect = response.rect;
                 if lyrics.synced
                     && response.clicked()

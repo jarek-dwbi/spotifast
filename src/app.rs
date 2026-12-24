@@ -16246,10 +16246,12 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: Some(i * 5000),
                         text: format!("Autoscroll lyric line {i}"),
+                        note: None,
                     })
                     .collect(),
                 synced: true,
                 instrumental: false,
+                estimated: false,
             }));
             if let Some(remote) = &mut app.remote {
                 remote.state.is_playing = false;

@@ -4783,7 +4783,7 @@ impl Worker {
         tokio::spawn(async move {
             // A local file's own words go first, then Spotify's: they
             // follow the recording exactly. Everything else, a signed-out
-            // session included, falls back to LRCLIB, then Genius.
+            // session included, falls back to LRCLIB, NetEase, then Genius.
             let own = match request.local_file {
                 Some(file) => tokio::task::spawn_blocking(move || crate::local_tags::lyrics(&file))
                     .await
@@ -4797,18 +4797,35 @@ impl Worker {
             };
             let result = match exact {
                 Some(found) => Ok(Some(found)),
-                None => match http {
-                    Ok(http) => crate::lyrics::fetch(&http, &cache_dir, &request.query)
+                None => match &http {
+                    Ok(http) => crate::lyrics::fetch(http, &cache_dir, &request.query)
                         .await
                         .map_err(|error| format!("{error:#}")),
-                    Err(error) => Err(error),
+                    Err(error) => Err(error.clone()),
                 },
             };
+            // The words show at once; Genius's notes on them follow when
+            // they come, and change nothing when there are none.
+            let words = match &result {
+                Ok(Some(found)) => Some(found.clone()),
+                _ => None,
+            };
             let _ = events.send(Event::Lyrics {
-                uri: request.uri,
+                uri: request.uri.clone(),
                 result,
             });
             waker.wake();
+            if let (Some(words), Ok(http)) = (words, http) {
+                let annotated =
+                    crate::lyrics::annotate(&http, &cache_dir, &request.query, words.clone()).await;
+                if annotated != words {
+                    let _ = events.send(Event::Lyrics {
+                        uri: request.uri,
+                        result: Ok(Some(annotated)),
+                    });
+                    waker.wake();
+                }
+            }
         });
     }
 

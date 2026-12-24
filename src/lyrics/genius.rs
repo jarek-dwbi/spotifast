@@ -1,19 +1,23 @@
-//! Genius, the last place to look for words.
+//! Genius: words when nobody else has them, and annotations for every song.
 //!
-//! Spotifast asks Genius only when Spotify and LRCLIB have nothing. Genius
-//! has no timing, so its lyrics are always plain. Its public API does not
-//! return lyrics text, so the song is found with the site's own search
-//! (no account or key needed) and the words are read from the song page's
-//! `data-lyrics-container` blocks.
+//! Spotifast asks Genius for words only when Spotify, LRCLIB and NetEase
+//! have nothing. Genius has no timing, so its lyrics are plain. Its public
+//! API does not return lyrics text, so the song is found with the site's own
+//! search (no account or key needed) and the words are read from the song
+//! page's `data-lyrics-container` blocks.
+//!
+//! Annotations, the explanations Genius readers write for a line, come from
+//! the song's referents and are shown on hover, whoever provided the words.
 //!
 //! A failure here is never shown: Genius is a bonus, and an error from it
-//! must not replace LRCLIB's answer.
+//! must not replace another source's answer.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use super::{Line, Lyrics, Query, clean_artist, clean_title, loose_match};
 
@@ -24,6 +28,17 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hits to read before giving up on a match.
 const HITS: &str = "10";
+/// Referents per page, Genius's maximum, and how many pages to read. A
+/// heavily annotated song has around a hundred.
+const REFERENTS_PER_PAGE: &str = "50";
+const MAX_REFERENT_PAGES: u32 = 4;
+
+/// An annotation and the words it explains.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Note {
+    pub fragment: String,
+    pub text: String,
+}
 
 /// Lyrics from Genius for `query`, cached beside LRCLIB's answers. `None`
 /// when Genius has nothing, cannot be reached, or changed its pages.
@@ -37,10 +52,15 @@ pub(super) async fn fetch(
     if let Some(cached) = super::cached(&cache_path) {
         return cached;
     }
-    let result = tokio::time::timeout(LOOKUP_TIMEOUT, lookup(http, site, query))
-        .await
-        .context("Genius did not respond in time")
-        .and_then(|result| result);
+    let result = tokio::time::timeout(LOOKUP_TIMEOUT, async {
+        let Some(song) = song(http, site, cache_dir, query).await? else {
+            return Ok(None);
+        };
+        words(http, site, &song).await
+    })
+    .await
+    .context("Genius did not respond in time")
+    .and_then(|result| result);
     match result {
         Ok(found) => {
             super::store(&cache_path, &found);
@@ -53,37 +73,78 @@ pub(super) async fn fetch(
     }
 }
 
-async fn lookup(http: &reqwest::Client, site: &str, query: &Query) -> Result<Option<Lyrics>> {
+/// Genius's annotations for `query`, cached. Empty when Genius has none or
+/// cannot be reached.
+pub(super) async fn notes(
+    http: &reqwest::Client,
+    site: &str,
+    cache_dir: &Path,
+    query: &Query,
+) -> Vec<Note> {
+    let cache_path = cache_dir.join(format!("genius-notes-{}.json", super::cache_key(query)));
+    if let Some(cached) = read::<Vec<Note>>(&cache_path, super::CACHE_LIFETIME) {
+        return cached;
+    }
+    let result = tokio::time::timeout(LOOKUP_TIMEOUT, async {
+        match song(http, site, cache_dir, query).await? {
+            Some(song) if song.id > 0 && !song.instrumental => referents(http, site, song.id).await,
+            _ => Ok(Vec::new()),
+        }
+    })
+    .await
+    .context("Genius did not respond in time")
+    .and_then(|result| result);
+    match result {
+        Ok(found) => {
+            write(&cache_path, &found);
+            found
+        }
+        Err(error) => {
+            log::debug!("genius annotations unavailable: {error:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// The Genius song for `query`, cached so the words and the notes share one
+/// search. A miss is remembered for a week, a failure not at all.
+async fn song(
+    http: &reqwest::Client,
+    site: &str,
+    cache_dir: &Path,
+    query: &Query,
+) -> Result<Option<Song>> {
+    let cache_path = cache_dir.join(format!("genius-song-{}.json", super::cache_key(query)));
+    if let Some(cached) = read::<Option<Song>>(&cache_path, super::CACHE_LIFETIME)
+        && (cached.is_some() || !super::older_than(&cache_path, super::NONE_LIFETIME))
+    {
+        return Ok(cached);
+    }
+    let found = search(http, site, query).await?;
+    write(&cache_path, &found);
+    Ok(found)
+}
+
+async fn search(http: &reqwest::Client, site: &str, query: &Query) -> Result<Option<Song>> {
     let title = clean_title(&query.title);
     let artist = clean_artist(&query.artist);
     if title.is_empty() || artist.is_empty() {
         return Ok(None);
     }
-    let response = http
-        .get(format!("{site}/api/search/song"))
-        .query(&[
+    let answer: Option<SearchAnswer> = get_json(
+        http,
+        &format!("{site}/api/search/song"),
+        &[
             ("q", format!("{artist} {title}").as_str()),
             ("per_page", HITS),
-        ])
-        .header("Accept", "application/json")
-        .timeout(SEARCH_TIMEOUT)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)
-        .context("cannot reach Genius")?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !response.status().is_success() {
-        bail!("Genius search answered {}", response.status());
-    }
-    let answer: SearchAnswer = response
-        .json()
-        .await
-        .context("unexpected answer from Genius search")?;
-    let Some(song) = pick(answer, &title, &artist) else {
-        return Ok(None);
-    };
+        ],
+        "search",
+    )
+    .await?;
+    Ok(answer.and_then(|answer| pick(answer, &title, &artist)))
+}
+
+async fn words(http: &reqwest::Client, site: &str, song: &Song) -> Result<Option<Lyrics>> {
     if song.instrumental {
         return Ok(Some(Lyrics {
             instrumental: true,
@@ -112,6 +173,123 @@ async fn lookup(http: &reqwest::Client, site: &str, query: &Query) -> Result<Opt
     Ok(from_page(&page))
 }
 
+async fn referents(http: &reqwest::Client, site: &str, song_id: u64) -> Result<Vec<Note>> {
+    let id = song_id.to_string();
+    let mut notes = Vec::new();
+    for page in 1..=MAX_REFERENT_PAGES {
+        let number = page.to_string();
+        let answer: Option<ReferentsAnswer> = get_json(
+            http,
+            &format!("{site}/api/referents"),
+            &[
+                ("song_id", id.as_str()),
+                ("text_format", "plain"),
+                ("per_page", REFERENTS_PER_PAGE),
+                ("page", number.as_str()),
+            ],
+            "annotations",
+        )
+        .await?;
+        let Some(answer) = answer else {
+            break;
+        };
+        let referents = answer.response.referents;
+        let full = referents.len().to_string() == REFERENTS_PER_PAGE;
+        notes.extend(referents.into_iter().filter_map(Referent::note));
+        if !full {
+            break;
+        }
+    }
+    Ok(notes)
+}
+
+/// One JSON request to Genius. A 404 is "nothing here", not a fault.
+async fn get_json<T: DeserializeOwned>(
+    http: &reqwest::Client,
+    url: &str,
+    params: &[(&str, &str)],
+    what: &str,
+) -> Result<Option<T>> {
+    let response = http
+        .get(url)
+        .query(params)
+        .header("Accept", "application/json")
+        .timeout(SEARCH_TIMEOUT)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("cannot reach Genius")?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        bail!("Genius {what} answered {}", response.status());
+    }
+    Ok(Some(response.json().await.with_context(|| {
+        format!("unexpected answer from Genius {what}")
+    })?))
+}
+
+fn read<T: DeserializeOwned>(path: &PathBuf, lifetime: Duration) -> Option<T> {
+    if super::older_than(path, lifetime) {
+        return None;
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+fn write<T: Serialize>(path: &Path, value: &T) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(text) = serde_json::to_string(value) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ReferentsAnswer {
+    response: ReferentsResponse,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ReferentsResponse {
+    referents: Vec<Referent>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Referent {
+    fragment: String,
+    annotations: Vec<Annotation>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Annotation {
+    body: Body,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Body {
+    plain: String,
+}
+
+impl Referent {
+    /// The first annotation with words, which is Genius's accepted one.
+    fn note(self) -> Option<Note> {
+        let text = self
+            .annotations
+            .into_iter()
+            .map(|annotation| annotation.body.plain.trim().to_string())
+            .find(|text| !text.is_empty())?;
+        let fragment = self.fragment.trim().to_string();
+        (!fragment.is_empty()).then_some(Note { fragment, text })
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct SearchAnswer {
@@ -136,9 +314,10 @@ struct Hit {
     result: Song,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Song {
+    id: u64,
     title: String,
     artist_names: String,
     primary_artist: Artist,
@@ -146,7 +325,7 @@ struct Song {
     instrumental: bool,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Artist {
     name: String,
@@ -214,6 +393,7 @@ pub(super) fn from_page(page: &str) -> Option<Lyrics> {
         lines.push(Line {
             at_ms: None,
             text: line.to_string(),
+            note: None,
         });
     }
     while lines.last().is_some_and(|last| last.text.is_empty()) {
@@ -229,6 +409,7 @@ pub(super) fn from_page(page: &str) -> Option<Lyrics> {
         lines,
         synced: false,
         instrumental: false,
+        estimated: false,
     })
 }
 
@@ -500,15 +681,52 @@ mod tests {
 
     #[tokio::test]
     async fn a_link_off_the_site_is_not_followed() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let song = Song {
+            url: "https://example.com/elsewhere".into(),
+            ..Song::default()
+        };
+        assert_eq!(
+            words(&http, "http://127.0.0.1:9", &song).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_come_from_the_matched_song_s_referents_and_are_cached() {
+        let referents = r#"{"response":{"referents":[
+            {"fragment":"First line & more","annotations":[{"body":{"plain":"What it means."}}]},
+            {"fragment":"Unexplained","annotations":[{"body":{"plain":"  "}}]}
+        ]}}"#;
         let (site, server) = genius(|_| {
-            vec![ok(
-                "application/json",
-                r#"{"response":{"sections":[{"hits":[{"result":{"title":"Song","primary_artist":{"name":"Artist"},"url":"https://example.com/elsewhere"}}]}]}}"#,
-            )]
+            vec![
+                ok(
+                    "application/json",
+                    r#"{"response":{"sections":[{"hits":[{"result":{"id":7,"title":"Song","primary_artist":{"name":"Artist"},"url":"https://genius.com/x"}}]}]}}"#,
+                ),
+                ok("application/json", referents),
+            ]
         })
         .await;
+        let cache =
+            std::env::temp_dir().join(format!("spotifast-genius-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        assert_eq!(lookup(&http, &site, &query()).await.unwrap(), None);
-        assert_eq!(server.await.unwrap().len(), 1);
+        let found = notes(&http, &site, &cache, &query()).await;
+        assert_eq!(
+            found,
+            [Note {
+                fragment: "First line & more".into(),
+                text: "What it means.".into()
+            }]
+        );
+        let paths = server.await.unwrap();
+        assert_eq!(
+            paths[1],
+            "/api/referents?song_id=7&text_format=plain&per_page=50&page=1"
+        );
+        // Cached: no server answers now.
+        assert_eq!(notes(&http, &site, &cache, &query()).await, found);
+        let _ = std::fs::remove_dir_all(&cache);
     }
 }

@@ -877,10 +877,12 @@ fn sample_lyrics() -> crate::lyrics::Lyrics {
             .map(|(at_ms, text)| crate::lyrics::Line {
                 at_ms: Some(*at_ms),
                 text: (*text).to_string(),
+                note: None,
             })
             .collect(),
         synced: true,
         instrumental: false,
+        estimated: false,
     }
 }
 
