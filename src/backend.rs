@@ -882,6 +882,8 @@ pub enum Command {
     },
     /// Resolve user ids to display names through the streaming session.
     UserNames(Vec<String>),
+    /// A person's profile page, by user id.
+    Profile(String),
     /// Read Spotify's play counts for an album's songs or an artist's
     /// popular songs, by the album's or the artist's URI.
     PlayCounts {
@@ -1104,6 +1106,11 @@ pub enum Event {
         id: String,
         name: Option<String>,
         image: Option<String>,
+    },
+    /// A person's profile page, or why it could not be read.
+    Profile {
+        id: String,
+        result: Result<session_reads::ProfilePage, String>,
     },
     /// Play counts by track URI for the album or artist `uri`, or why they
     /// could not be read.
@@ -2796,6 +2803,7 @@ impl Worker {
                     }
                 }
                 Command::UserNames(ids) => self.fetch_user_names(ids),
+                Command::Profile(id) => self.fetch_profile(id),
                 Command::PlayCounts { uri, generation } => self.fetch_play_counts(uri, generation),
                 Command::FriendActivity(generation) => self.fetch_friend_activity(generation),
                 Command::LoadLikedSongsCache { generation } => {
@@ -4891,6 +4899,35 @@ impl Worker {
                 let _ = events.send(Event::UserName { id, name, image });
                 waker.wake();
             }
+        });
+    }
+
+    /// Ask Spotify for a person's profile page. Like their names, only the
+    /// streaming session can ask.
+    fn fetch_profile(&self, id: String) {
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let Some(engine) = self.engine.clone() else {
+            let _ = events.send(Event::Profile {
+                id,
+                result: Err("Profiles need playback enabled in Spotifast.".into()),
+            });
+            waker.wake();
+            return;
+        };
+        tokio::spawn(async move {
+            let read = tokio::time::timeout(
+                Duration::from_secs(15),
+                session_reads::profile_page(engine.session(), &id),
+            )
+            .await;
+            let result = match read {
+                Ok(Ok(page)) => Ok(page),
+                Ok(Err(error)) => Err(format!("{error:#}")),
+                Err(_) => Err("Spotify took too long to answer.".to_string()),
+            };
+            let _ = events.send(Event::Profile { id, result });
+            waker.wake();
         });
     }
 

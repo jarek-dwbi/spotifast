@@ -127,6 +127,8 @@ pub enum Page {
     Radio(String),
     Queue,
     Settings,
+    /// A person's profile, by Spotify user id.
+    Profile(String),
 }
 
 impl Page {
@@ -148,6 +150,7 @@ impl Page {
             Page::Radio(seed) => format!("radio:{seed}"),
             Page::Queue => "queue".into(),
             Page::Settings => "settings".into(),
+            Page::Profile(id) => format!("user:{id}"),
         }
     }
 
@@ -171,6 +174,7 @@ impl Page {
                     "album" => Page::Album(id.into()),
                     "artist" => Page::Artist(id.into()),
                     "show" => Page::Show(id.into()),
+                    "user" if !id.is_empty() => Page::Profile(id.into()),
                     "radio" if crate::util::station_uri(id).is_some() => Page::Radio(id.into()),
                     _ => return None,
                 }
@@ -1156,7 +1160,15 @@ impl SectionLoop {
 
 #[cfg(test)]
 mod section_loop_tests {
-    use super::SectionLoop;
+    use super::{Page, SectionLoop};
+
+    #[test]
+    fn a_profile_page_survives_being_remembered() {
+        let page = Page::Profile("alice".into());
+        assert_eq!(page.encode(), "user:alice");
+        assert_eq!(Page::decode("user:alice"), Some(page));
+        assert_eq!(Page::decode("user:"), None);
+    }
 
     #[test]
     fn a_loop_needs_a_second_and_stays_clear_of_the_song_s_end() {

@@ -1153,6 +1153,96 @@ fn profile_from_json(json: &serde_json::Value) -> UserProfile {
     }
 }
 
+/// A person's public profile, as Spotify's own apps show it: who they are,
+/// how many follow them, their public playlists and, when they share them,
+/// the artists they played lately.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfilePage {
+    pub name: Option<String>,
+    pub image_url: Option<String>,
+    pub followers: Option<u64>,
+    pub following: Option<u64>,
+    pub public_playlists_total: Option<u64>,
+    pub playlists: Vec<ProfileItem>,
+    pub artists: Vec<ProfileItem>,
+}
+
+/// A playlist or artist on a profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProfileItem {
+    pub uri: String,
+    pub name: String,
+    pub image_url: Option<String>,
+    /// A playlist's owner, when it is someone else's.
+    pub owner: Option<String>,
+}
+
+impl ProfileItem {
+    /// The id at the end of the item's `spotify:…:id` URI.
+    pub fn id(&self) -> &str {
+        self.uri.rsplit(':').next().unwrap_or_default()
+    }
+}
+
+/// How many of a profile's playlists and artists to ask for.
+const PROFILE_PLAYLISTS: u32 = 50;
+const PROFILE_ARTISTS: u32 = 20;
+
+/// The profile page for `user_id`, from the same view as [`user_profile`].
+pub async fn profile_page(session: &Session, user_id: &str) -> anyhow::Result<ProfilePage> {
+    let bytes = session
+        .spclient()
+        .get_user_profile(user_id, Some(PROFILE_PLAYLISTS), Some(PROFILE_ARTISTS))
+        .await
+        .map_err(|error| anyhow::anyhow!("Spotify didn't answer for this profile: {error}"))?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("Spotify answered this profile in an unexpected way."))?;
+    Ok(profile_page_from_json(&json))
+}
+
+/// Reads a profile view answer. Every field is optional: Spotify leaves out
+/// what a person keeps private.
+fn profile_page_from_json(json: &serde_json::Value) -> ProfilePage {
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let count = |key: &str| json.get(key).and_then(serde_json::Value::as_u64);
+    let items = |key: &str, kind: &str| -> Vec<ProfileItem> {
+        json.get(key)
+            .and_then(|value| value.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|item| {
+                let uri = text(item, "uri")?;
+                if !uri.starts_with(&format!("spotify:{kind}:")) {
+                    return None;
+                }
+                Some(ProfileItem {
+                    name: text(item, "name").unwrap_or_default(),
+                    image_url: text(item, "image_url"),
+                    owner: text(item, "owner_name"),
+                    uri,
+                })
+            })
+            .collect()
+    };
+    let profile = profile_from_json(json);
+    ProfilePage {
+        name: profile.name,
+        image_url: profile.image_url,
+        followers: count("followers_count"),
+        following: count("following_count"),
+        public_playlists_total: count("total_public_playlists_count"),
+        playlists: items("public_playlists", "playlist"),
+        artists: items("recently_played_artists", "artist"),
+    }
+}
+
 /// What one friend is listening to, or last played, with names to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FriendActivity {
@@ -2415,6 +2505,47 @@ mod tests {
 
         let json: serde_json::Value = serde_json::from_str("{}").unwrap();
         assert_eq!(profile_from_json(&json), UserProfile::default());
+    }
+    #[test]
+    fn a_profile_page_reads_what_the_person_shares() {
+        let json = serde_json::json!({
+            "uri": "spotify:user:alice",
+            "name": "Alice",
+            "image_url": "https://i.scdn.co/image/a",
+            "followers_count": 12,
+            "following_count": 3,
+            "total_public_playlists_count": 2,
+            "public_playlists": [
+                {"uri": "spotify:playlist:p1", "name": "Mine", "image_url": "https://img/p1",
+                 "owner_name": "Alice"},
+                {"uri": "spotify:playlist:p2", "name": "Saved"},
+                {"uri": "spotify:album:not-a-playlist", "name": "Odd"}
+            ],
+            "recently_played_artists": [
+                {"uri": "spotify:artist:a1", "name": "Band", "image_url": "https://img/a1"}
+            ]
+        });
+        let page = profile_page_from_json(&json);
+        assert_eq!(page.name.as_deref(), Some("Alice"));
+        assert_eq!((page.followers, page.following), (Some(12), Some(3)));
+        assert_eq!(page.public_playlists_total, Some(2));
+        let names: Vec<&str> = page
+            .playlists
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect();
+        assert_eq!(names, ["Mine", "Saved"]);
+        assert_eq!(page.playlists[0].id(), "p1");
+        assert_eq!(page.playlists[0].owner.as_deref(), Some("Alice"));
+        assert_eq!(page.artists[0].id(), "a1");
+    }
+
+    #[test]
+    fn a_private_profile_is_just_a_name() {
+        let page = profile_page_from_json(&serde_json::json!({"name": "Bob"}));
+        assert_eq!(page.name.as_deref(), Some("Bob"));
+        assert_eq!(page.followers, None);
+        assert!(page.playlists.is_empty() && page.artists.is_empty());
     }
 
     #[test]

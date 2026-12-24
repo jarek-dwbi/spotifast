@@ -842,6 +842,16 @@ You can replace it with other text instead.
 If Spotify refuses permission, sign in again and approve image uploads. If you
 use your own Client ID, authorize it again in Settings as well.
 
+## Profiles
+
+Open your own profile from the account menu at the top right (**Profile**),
+someone else's by choosing their name in Listening activity or a playlist
+owner's name under the playlist title. A profile shows the person's picture
+and name, their public playlists and followers, and the artists they played
+lately when they share them. Choose a playlist or an artist to open it.
+Profiles need playback enabled in Spotifast, because only the playback
+session can read them.
+
 ## Looping part of a song
 
 To play one part of a song over and over, such as a chorus you are learning,
@@ -863,7 +873,8 @@ from LRCLIB by its artist, title, album and length. When LRCLIB has no timed
 lyrics, Spotifast asks NetEase Cloud Music, and when nobody has words, Genius.
 Words without timing follow the song by estimate, and the panel says
 **Timing is estimated**. A line with a faint underline has a Genius
-annotation: hover over it to read the explanation.
+annotation: hover over it to read the explanation. The lyrics stop moving
+while you read and pick the song back up when the pointer leaves.
 Synced lyrics follow the playing line automatically. Scroll to pause following,
 choose **Follow** to resume it, or choose a line to jump to that part of the song.
 

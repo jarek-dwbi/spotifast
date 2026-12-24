@@ -231,7 +231,14 @@ fn row(
             egui::Sides::new().shrink_left().show(
                 ui,
                 |ui| {
-                    theme::text(ui, &friend.user_name, theme::semibold(13.5), palette.text);
+                    let id = friend.user_uri.rsplit(':').next().unwrap_or_default();
+                    if theme::link(ui, &friend.user_name, theme::semibold(13.5), palette.text)
+                        .on_hover_text(gettext(app.locale, "Open profile"))
+                        .clicked()
+                        && !id.is_empty()
+                    {
+                        action = Some(Action::Open(Page::Profile(id.to_string())));
+                    }
                 },
                 |ui| {
                     if friend.playing {

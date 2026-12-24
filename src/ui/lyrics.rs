@@ -38,6 +38,18 @@ fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
 
 /// Widest a Genius note's hover card grows before it wraps.
 const NOTE_WIDTH: f32 = 340.0;
+/// Set while the pointer rests on an annotated line.
+const READING_NOTE_ID: &str = "lyrics-reading-note";
+
+/// Whether a note was being read in the last frame. Following holds still
+/// meanwhile, so the line under the pointer and its note stay put, and
+/// picks the song back up once the pointer leaves.
+fn reading_note(ui: &egui::Ui) -> bool {
+    let id = egui::Id::new(READING_NOTE_ID);
+    ui.ctx()
+        .data_mut(|data| data.remove_temp::<bool>(id))
+        .unwrap_or(false)
+}
 
 /// A line Genius explains is underlined faintly, and its note shows on
 /// hover, as on Genius.
@@ -50,6 +62,13 @@ fn with_note(
     let Some(note) = &line.note else {
         return response;
     };
+    if response.hovered() {
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(egui::Id::new(READING_NOTE_ID), true));
+        // Ask for the next frame, so following resumes as soon as the
+        // pointer leaves even when nothing else is drawing.
+        ui.ctx().request_repaint();
+    }
     let rect = response.rect;
     ui.painter().hline(
         rect.x_range(),
@@ -245,7 +264,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     };
 
     let active = lyrics.active_line(now.position_ms);
-    let follow = app.lyrics_following && app.lyrics_line_shown != Some(active);
+    let reading = reading_note(ui);
+    let follow = app.lyrics_following && !reading && app.lyrics_line_shown != Some(active);
     // The line being sung is bold and in the accent colour; every other
     // line is quiet, regular text, the same before and after it has been
     // sung. A line takes 220 ms to light up or fade, as in omarchy-lyrics.
@@ -328,7 +348,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             }
             // Words without timing can only be followed by the clock: sit
             // at the part of the text the song is probably at.
-            if app.lyrics_following && !lyrics.synced && now.duration_ms > 0 {
+            if app.lyrics_following && !reading && !lyrics.synced && now.duration_ms > 0 {
                 let fraction =
                     (f64::from(now.position_ms) / f64::from(now.duration_ms)).clamp(0.0, 1.0);
                 let content = ui.min_rect();
@@ -353,7 +373,8 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     {
         app.lyrics_following = false;
     }
-    app.lyrics_line_shown = Some(active);
+    // After a note, the line being sung is shown again at once.
+    app.lyrics_line_shown = if reading { None } else { Some(active) };
 }
 
 pub fn fullscreen(app: &mut App, ui: &mut egui::Ui) {
@@ -897,9 +918,14 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
     };
 
     let active = lyrics.active_line(now.position_ms);
+    let reading = reading_note(ui);
     // A Follow click resets the remembered line after drawing. Other frames
     // record the shown line before any line-click action restores following.
-    if !app
+    // While a note is read nothing is recorded, so the sung line is shown
+    // again the moment the pointer leaves.
+    if reading {
+        app.lyrics_line_shown = None;
+    } else if !app
         .actions
         .iter()
         .any(|action| matches!(action, Action::FollowLyrics))
@@ -912,7 +938,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             input.smooth_scroll_delta.y != 0.0
                 || (input.pointer.primary_down() && input.pointer.delta().y != 0.0)
         });
-    let following = app.lyrics_following && !manual_scroll;
+    let following = app.lyrics_following && !manual_scroll && !reading;
     let follow = following && app.lyrics_line_shown != Some(active);
     let animation = crate::motion::scroll(ui.ctx(), 0.45);
     let size = (ui.available_width() * 0.046).clamp(28.0, 42.0);

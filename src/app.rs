@@ -598,6 +598,8 @@ pub struct App {
     /// Never reset on page eviction or account reset, so old replies cannot match.
     artist_top_tracks_generation: u64,
     pub show_pages: HashMap<String, ShowPage>,
+    /// People's profile pages, by user id.
+    pub profile_pages: HashMap<String, Loadable<crate::session_reads::ProfilePage>>,
     /// Radio pages by the seed's URI.
     pub radio_pages: HashMap<String, RadioPage>,
     /// Songs the account hid in Spotify's playlists, by playlist URI, as
@@ -1368,6 +1370,7 @@ impl App {
             artist_pages: HashMap::new(),
             artist_top_tracks_generation: 0,
             show_pages: HashMap::new(),
+            profile_pages: HashMap::new(),
             radio_pages: HashMap::new(),
             hidden_songs: HashMap::new(),
             hidden_songs_revision: 0,
@@ -3113,6 +3116,14 @@ impl App {
                 Event::FriendActivity { generation, result } => {
                     self.receive_friends(generation, result)
                 }
+                Event::Profile { id, result } => {
+                    if let Some(page) = self.profile_pages.get_mut(&id) {
+                        *page = match result {
+                            Ok(found) => Loadable::Loaded(found),
+                            Err(error) => Loadable::Failed(error),
+                        };
+                    }
+                }
                 Event::UserName { id, name, image } => {
                     self.set_user_name(id.clone(), name);
                     self.set_user_image(id, image);
@@ -3703,6 +3714,11 @@ impl App {
                         }
                     }
                     self.ensure_loaded(Page::Artist(id));
+                }
+            }
+            Page::Profile(id) => {
+                if self.profile_pages.get(&id).is_none_or(Loadable::needs_load) {
+                    self.ensure_loaded(Page::Profile(id));
                 }
             }
             Page::Show(id) => {
@@ -6546,6 +6562,16 @@ impl App {
                 }
             }
             Page::Settings => self.refresh_autostart(),
+            Page::Profile(id) => {
+                let page = self
+                    .profile_pages
+                    .entry(id.clone())
+                    .or_insert(Loadable::NotLoaded);
+                if page.needs_load() && self.network_reachable {
+                    *page = Loadable::Loading;
+                    self.backend.send(Command::Profile(id));
+                }
+            }
         }
     }
 
@@ -7285,6 +7311,9 @@ impl App {
                 self.radio_pages.remove(seed);
             }
             Page::Queue => self.queue = Loadable::NotLoaded,
+            Page::Profile(id) => {
+                self.profile_pages.insert(id.clone(), Loadable::NotLoaded);
+            }
             _ => {}
         }
         self.ensure_loaded(page);
@@ -28500,6 +28529,39 @@ mod tests {
                 app.backend.shutdown();
             }
         }
+    }
+
+    #[test]
+    fn a_profile_page_loads_once_and_keeps_its_answer() {
+        let mut app = headless_app();
+        app.network_reachable = true;
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.ensure_loaded(Page::Profile("alice".into()));
+        assert!(matches!(
+            app.profile_pages.get("alice"),
+            Some(Loadable::Loading)
+        ));
+        let page = crate::session_reads::ProfilePage {
+            name: Some("Alice".into()),
+            followers: Some(12),
+            ..Default::default()
+        };
+        app.handle_backend_events(vec![Event::Profile {
+            id: "alice".into(),
+            result: Ok(page.clone()),
+        }]);
+        assert_eq!(
+            app.profile_pages.get("alice"),
+            Some(&Loadable::Loaded(page))
+        );
+        // An answer for a page nobody opened is dropped.
+        app.handle_backend_events(vec![Event::Profile {
+            id: "bob".into(),
+            result: Err("no".into()),
+        }]);
+        assert!(!app.profile_pages.contains_key("bob"));
     }
 
     #[test]
