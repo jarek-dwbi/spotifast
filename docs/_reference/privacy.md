@@ -61,6 +61,10 @@ Spotifast connects only to the services below.
   20-second lookup budget, respecting `Retry-After`; search can recover when
   the exact lookup is temporarily unavailable. A failed lookup can use older
   cached lyrics, but never caches an outage as a missing transcription.
+- **Genius.** When LRCLIB has no lyrics either, Spotifast searches
+  [genius.com](https://genius.com) for the song's artist and title, then
+  loads the matching song page to read its words. Nothing identifying you
+  is included. A failure is never shown and never cached as a miss.
 - **GitHub.** Once a day, Spotifast asks GitHub for the latest release. You
   can turn automatic checks off in Settings. Downloading an update, and the
   first opening of MilkDrop, also fetch files from GitHub. No Spotify data is

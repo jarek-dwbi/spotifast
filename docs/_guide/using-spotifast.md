@@ -847,7 +847,8 @@ use your own Client ID, authorize it again in Settings as well.
 Choose the microphone button in the player bar, or press **L**, to open lyrics.
 A local file from a playlist shows the words in a `.lrc` file of the same name
 beside it, or in its own tags, and the cover in its tags; otherwise lyrics come
-from LRCLIB by its artist, title, album and length.
+from LRCLIB by its artist, title, album and length. When LRCLIB has none,
+Spotifast looks the song up on Genius, whose lyrics have no timing.
 Synced lyrics follow the playing line automatically. Scroll to pause following,
 choose **Follow** to resume it, or choose a line to jump to that part of the song.
 

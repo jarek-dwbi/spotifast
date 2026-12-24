@@ -1,8 +1,9 @@
-//! Lyrics for the playing track, from Spotify, a local file or LRCLIB.
+//! Lyrics for the playing track, from Spotify, a local file, LRCLIB or Genius.
 //!
 //! [LRCLIB](https://lrclib.net) provides plain and LRC-synced lyrics without an
 //! account or key. Spotifast tries Spotify's transcription first when the
-//! playback session is signed in, then LRCLIB.
+//! playback session is signed in, then LRCLIB, then [Genius](https://genius.com)
+//! for plain words when nobody else has any (see `genius`).
 //!
 //! Matching starts with an exact lookup, then ranks search results. Track
 //! length is the strongest signal for distinguishing versions with the same
@@ -15,6 +16,8 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+
+mod genius;
 
 const API: &str = "https://lrclib.net/api";
 /// Lyrics do not change; a cached answer is good for this long.
@@ -142,13 +145,22 @@ pub fn previously_found(path: &Path) -> Option<Lyrics> {
     read_cache_contents(path).flatten()
 }
 
-/// Fetches lyrics for `query`, using the disk cache when available.
+/// Fetches lyrics for `query`, using the disk cache when available: LRCLIB
+/// first, then Genius when LRCLIB has no words. Genius only ever adds an
+/// answer; when it has none, LRCLIB's answer (or error) stands.
 pub async fn fetch(
     http: &reqwest::Client,
     cache_dir: &Path,
     query: &Query,
 ) -> Result<Option<Lyrics>> {
-    fetch_from(http, API, cache_dir, query).await
+    let lrclib = fetch_from(http, API, cache_dir, query).await;
+    if matches!(lrclib, Ok(Some(_))) {
+        return lrclib;
+    }
+    match genius::fetch(http, genius::SITE, cache_dir, query).await {
+        Some(found) => Ok(Some(found)),
+        None => lrclib,
+    }
 }
 
 async fn fetch_from(
