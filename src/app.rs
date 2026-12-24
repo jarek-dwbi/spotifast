@@ -3638,6 +3638,7 @@ impl App {
                     self.load_more(Page::LikedSongs);
                 }
             }
+            Page::LikedByArtist(_) => self.ensure_all_liked_songs(),
             Page::Albums => {
                 if !self.library.albums.loaded_once || self.library.albums.error.is_some() {
                     self.library.albums.error = None;
@@ -6441,6 +6442,7 @@ impl App {
             }
             Page::Search => {}
             Page::LikedSongs => self.ensure_liked_songs(),
+            Page::LikedByArtist(_) => self.ensure_all_liked_songs(),
             Page::Albums => {
                 if self.network_reachable && !self.library.albums.loaded_once {
                     self.load_more(Page::Albums);
@@ -9343,7 +9345,7 @@ impl App {
                     self.sync_liked_songs();
                     self.checkpoint_liked_songs(false);
                 }
-                if succeeded && (more || self.table_sorts.contains_key(&Page::LikedSongs)) {
+                if succeeded && (more || self.liked_needs_all()) {
                     self.load_more(Page::LikedSongs);
                 }
             }
@@ -15256,6 +15258,27 @@ impl App {
 }
 
 impl App {
+    /// Whether every Liked Song is needed now, rather than the pages
+    /// scrolled to: a sorted Liked Songs, or one artist's liked songs.
+    fn liked_needs_all(&self) -> bool {
+        self.table_sorts.contains_key(&Page::LikedSongs)
+            || matches!(self.page(), Page::LikedByArtist(_))
+    }
+
+    /// One artist's liked songs need the whole list: from the cache, then
+    /// the pages it still lacks.
+    fn ensure_all_liked_songs(&mut self) {
+        self.ensure_liked_songs();
+        if self.liked_songs.cache_checked
+            && self.network_reachable
+            && !self.library.liked.is_complete()
+            && !self.library.liked.loading
+        {
+            self.library.liked.error = None;
+            self.load_more(Page::LikedSongs);
+        }
+    }
+
     fn ensure_liked_songs(&mut self) {
         if self.liked_songs.cache_loading || self.liked_songs.refreshing() {
             return;
@@ -15317,7 +15340,7 @@ impl App {
             && self.network_reachable
         {
             self.refresh_liked_songs();
-        } else if self.table_sorts.contains_key(&Page::LikedSongs) && self.network_reachable {
+        } else if self.liked_needs_all() && self.network_reachable {
             self.load_more(Page::LikedSongs);
         }
     }
@@ -28544,6 +28567,24 @@ mod tests {
     }
 
     #[test]
+    fn an_artist_s_liked_songs_ask_for_the_rest_of_liked_songs() {
+        let mut app = headless_app();
+        app.liked_songs.cache_checked = true;
+        app.network_reachable = true;
+        app.library.liked.loaded_once = true;
+        app.library.liked.next_offset = Some(50);
+        assert!(!app.library.liked.is_complete());
+        app.history = vec![Page::LikedByArtist("art0".into())];
+        app.history_index = 0;
+        assert!(app.liked_needs_all(), "the whole list is needed here");
+        app.ensure_all_liked_songs();
+        assert!(app.library.liked.loading, "the next page is asked for");
+        // Elsewhere, unsorted Liked Songs loads only as far as scrolled.
+        app.history = vec![Page::Home];
+        assert!(!app.liked_needs_all());
+    }
+
+    #[test]
     fn a_profile_page_loads_once_and_keeps_its_answer() {
         let mut app = headless_app();
         app.network_reachable = true;
@@ -32852,6 +32893,7 @@ mod tests {
                         name: "Test",
                         save_radio: None,
                         plays_shown_rows: false,
+                        part_of_context: false,
                     },
                     None,
                 );

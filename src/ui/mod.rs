@@ -380,6 +380,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                             Page::Queue => queue::page(app, ui),
                             Page::Settings => settings::show(app, ui),
                             Page::Profile(id) => profile::show(app, ui, &id),
+                            Page::LikedByArtist(id) => collection::liked_by_artist(app, ui, &id),
                         }
                     });
                 if app.dialog.is_none() && !app.show_devices {

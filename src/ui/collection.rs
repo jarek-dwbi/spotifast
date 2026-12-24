@@ -319,6 +319,10 @@ pub struct Actions<'a> {
     /// Play the songs on screen even with Shuffle on: some of the context's
     /// songs are hidden (#779).
     pub plays_shown_rows: bool,
+    /// The page is a part of its context (one artist's Liked Songs), so the
+    /// context playing is not this page playing: Play starts the page's
+    /// songs rather than pausing the context.
+    pub part_of_context: bool,
 }
 
 /// The big play button and its neighbours; returns the filter text if a
@@ -334,7 +338,8 @@ pub fn actions_row(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
         if let Some(uri) = &actions.play_uri {
-            let context_here = app.playing_context_uri().as_deref() == Some(uri.as_str());
+            let context_here = !actions.part_of_context
+                && app.playing_context_uri().as_deref() == Some(uri.as_str());
             let now_playing_here = context_here && app.believed_playing();
             let is_filtered = filter.as_ref().is_some_and(|f| !f.trim().is_empty());
             // A radio is mixed afresh each time Spotify is asked, so it
@@ -2383,6 +2388,7 @@ fn playlist_actions<'a>(
         name: &playlist.name,
         save_radio: None,
         plays_shown_rows: false,
+        part_of_context: false,
     }
 }
 
@@ -2406,6 +2412,7 @@ fn album_actions<'a>(
         name: &album.name,
         save_radio: None,
         plays_shown_rows: false,
+        part_of_context: false,
     }
 }
 
@@ -2598,6 +2605,7 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
         name: &liked_title,
         save_radio: None,
         plays_shown_rows: false,
+        part_of_context: false,
     };
     if !app.network_reachable {
         disabled_actions_row(app, ui, actions, Some(&mut filter));
@@ -2641,6 +2649,172 @@ pub fn liked(app: &mut App, ui: &mut egui::Ui) {
             filter: &filter,
             items_revision: app.library.liked.revision,
             plays_shown_rows: false,
+        },
+    );
+}
+
+/// Whether `track` is by the artist with id `artist_id`, lead or featured.
+pub(super) fn track_by_artist(track: &crate::api::models::Track, artist_id: &str) -> bool {
+    track
+        .artists
+        .iter()
+        .any(|artist| artist.id.as_deref() == Some(artist_id))
+}
+
+/// The artist's name, from wherever it is known: their page, the library,
+/// or one of the liked songs.
+pub(super) fn artist_name(app: &App, artist_id: &str) -> Option<String> {
+    app.artist_pages
+        .get(artist_id)
+        .and_then(|page| page.artist.get())
+        .or_else(|| app.known_artist(artist_id))
+        .map(|artist| artist.name.clone())
+        .or_else(|| {
+            app.library.liked.items.iter().find_map(|saved| {
+                saved
+                    .track
+                    .artists
+                    .iter()
+                    .find(|artist| artist.id.as_deref() == Some(artist_id))
+                    .map(|artist| artist.name.clone())
+            })
+        })
+}
+
+/// Liked Songs by one artist, as Spotify's artist pages open them: the
+/// songs of Liked Songs the artist is on, in Liked Songs' order.
+pub fn liked_by_artist(app: &mut App, ui: &mut egui::Ui, artist_id: &str) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let page = Page::LikedByArtist(artist_id.to_string());
+    let revision = app.library.liked.revision;
+    let names = app.user_names_revision;
+    let items = match table_items_hit(app, &page, revision, revision, names) {
+        Some(items) => items,
+        None => {
+            let rows = app
+                .library
+                .liked
+                .items
+                .iter()
+                .filter(|saved| track_by_artist(&saved.track, artist_id))
+                .map(liked_row)
+                .collect();
+            remember_table_items(app, page.clone(), revision, revision, names, rows)
+        }
+    };
+    let complete = app.library.liked.is_complete();
+    let count = items.len() as u32;
+    let name = artist_name(app, artist_id).unwrap_or_default();
+    let title = gettext(locale, "Liked Songs");
+    let count_text = if complete {
+        songs_and_duration(locale, count, total_duration(&items))
+    } else {
+        song_count(locale, count)
+    };
+    hero(
+        app,
+        ui,
+        Hero {
+            images: HeroImages::default(),
+            liked: true,
+            kind: gettext(locale, "Playlist"),
+            title: &title,
+            description: None,
+            byline: vec![
+                (name.clone(), Some(Page::Artist(artist_id.to_string()))),
+                (count_text, None),
+            ],
+            byline_tooltip: None,
+            avatar: None,
+            round: false,
+        },
+    );
+    let collection_uri = app
+        .user
+        .as_ref()
+        .map(|user| format!("spotify:user:{}:collection", user.id));
+    let filter_id = egui::Id::new(("liked-artist-filter", artist_id));
+    let mut filter = ui
+        .data(|data| data.get_temp::<String>(filter_id))
+        .unwrap_or_default();
+    let needle = filter.trim().to_lowercase();
+    let sort = app.table_sorts.get(&page).copied();
+    let table_view = prepare_table_view(
+        ui,
+        app,
+        &page,
+        &items,
+        ViewOptions {
+            needle: &needle,
+            sort,
+            plays_shown_rows: true,
+        },
+        revision,
+    );
+    let view = table_view.view_uris.as_ref().map(Arc::clone);
+    let heading = format!("{title} · {name}");
+    let actions = Actions {
+        play_uri: collection_uri.clone(),
+        view,
+        saved: None,
+        saved_icons: (Icon::Heart, Icon::HeartFilled),
+        saved_tooltips: Default::default(),
+        owned_playlist: None,
+        reload: None,
+        name: &heading,
+        save_radio: None,
+        // Only this artist's songs play, not the rest of Liked Songs, and
+        // Liked Songs playing elsewhere is not this page playing.
+        plays_shown_rows: true,
+        part_of_context: true,
+    };
+    if !app.network_reachable {
+        disabled_actions_row(app, ui, actions, Some(&mut filter));
+    } else {
+        actions_row(app, ui, actions, Some(&mut filter));
+    }
+    ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+    if !complete {
+        // The rest of Liked Songs is still coming; say so rather than
+        // let a short list look final.
+        ui.add_space(4.0);
+        theme::text(
+            ui,
+            gettext(locale, "Still finding your liked songs by this artist…"),
+            theme::regular(13.0),
+            palette.secondary,
+        );
+        ui.add_space(4.0);
+    }
+    let uris: Arc<[String]> = items
+        .iter()
+        .map(|(item, _, _)| item.uri().to_string())
+        .collect::<Vec<_>>()
+        .into();
+    // A refresh of a complete list changes nothing shown here.
+    let loading = app.library.liked.loading && !complete;
+    let error = app.library.liked.error.clone();
+    table(
+        app,
+        ui,
+        Table {
+            items: &items,
+            row_offset: 0,
+            pagination: None,
+            context: RowContext::Uris(uris),
+            show_album: true,
+            show_cover: true,
+            show_added: true,
+            show_added_by: false,
+            show_plays: false,
+            page,
+            loading,
+            error: error.as_deref(),
+            can_load_more: false,
+            filter: &filter,
+            items_revision: revision,
+            plays_shown_rows: true,
         },
     );
 }
@@ -4964,6 +5138,7 @@ mod tests {
                             name: "Seed Radio",
                             save_radio: Some("spotify:track:seed".into()),
                             plays_shown_rows: false,
+                            part_of_context: false,
                         },
                         None,
                     )
@@ -5049,6 +5224,7 @@ mod tests {
                                     name: "Test",
                                     save_radio: None,
                                     plays_shown_rows: false,
+                                    part_of_context: false,
                                 },
                                 Some(&mut filter),
                             )
@@ -5174,6 +5350,7 @@ mod tests {
                         name: "Test",
                         save_radio: None,
                         plays_shown_rows: false,
+                        part_of_context: false,
                     },
                     None,
                 );
@@ -5238,6 +5415,7 @@ mod tests {
                             name: "Test",
                             save_radio: None,
                             plays_shown_rows: false,
+                            part_of_context: false,
                         },
                         None,
                     );
@@ -5263,6 +5441,91 @@ mod tests {
             "a hovered shuffle button must still show that shuffle is on: {tints:?}"
         );
         assert!(!tints.contains(&app.palette.text), "{tints:?}");
+    }
+
+    /// On one artist's Liked Songs, Liked Songs already playing is not this
+    /// page playing: Play starts the artist's songs instead of pausing.
+    #[test]
+    fn a_part_of_a_playing_context_plays_its_own_songs() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        let collection = "spotify:user:me:collection".to_string();
+        app.remote = Some(crate::app::RemoteSnapshot {
+            state: crate::api::models::PlaybackState {
+                is_playing: true,
+                context: Some(crate::api::models::Context {
+                    uri: collection.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            received_at: std::time::Instant::now(),
+        });
+        assert_eq!(
+            app.playing_context_uri().as_deref(),
+            Some(collection.as_str())
+        );
+        let screen = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        ));
+        let click = egui::pos2(28.0, 28.0);
+        for events in [
+            Vec::new(),
+            vec![
+                egui::Event::PointerMoved(click),
+                egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: screen,
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    actions_row(
+                        &mut app,
+                        ui,
+                        Actions {
+                            play_uri: Some(collection.clone()),
+                            view: Some(Arc::from(["spotify:track:1".into()])),
+                            saved: None,
+                            saved_icons: (Icon::Heart, Icon::HeartFilled),
+                            saved_tooltips: Default::default(),
+                            owned_playlist: None,
+                            reload: None,
+                            name: "Liked Songs",
+                            save_radio: None,
+                            plays_shown_rows: true,
+                            part_of_context: true,
+                        },
+                        None,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(
+            matches!(
+                app.actions.as_slice(),
+                [Action::PlayFromRow { context: RowContext::View { uris, .. }, .. }]
+                    if uris.as_ref() == ["spotify:track:1".to_string()]
+            ),
+            "expected the artist's songs to play, got {:?}",
+            app.actions
+        );
     }
 
     #[test]
@@ -5297,6 +5560,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    part_of_context: false,
                 },
                 None,
             );
@@ -5345,6 +5609,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    part_of_context: false,
                 },
                 None,
             );
@@ -5397,6 +5662,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    part_of_context: false,
                 },
                 None,
             );
@@ -5445,6 +5711,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    part_of_context: false,
                 },
                 None,
             );
@@ -5498,6 +5765,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    part_of_context: false,
                 },
                 Some(&mut filter),
             );
@@ -5546,6 +5814,7 @@ mod tests {
                     name: "Test",
                     save_radio: None,
                     plays_shown_rows: false,
+                    part_of_context: false,
                 },
                 Some(&mut filter),
             );

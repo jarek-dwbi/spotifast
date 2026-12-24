@@ -129,6 +129,8 @@ pub enum Page {
     Settings,
     /// A person's profile, by Spotify user id.
     Profile(String),
+    /// The Liked Songs by one artist, by artist id.
+    LikedByArtist(String),
 }
 
 impl Page {
@@ -151,6 +153,7 @@ impl Page {
             Page::Queue => "queue".into(),
             Page::Settings => "settings".into(),
             Page::Profile(id) => format!("user:{id}"),
+            Page::LikedByArtist(id) => format!("liked-artist:{id}"),
         }
     }
 
@@ -175,6 +178,7 @@ impl Page {
                     "artist" => Page::Artist(id.into()),
                     "show" => Page::Show(id.into()),
                     "user" if !id.is_empty() => Page::Profile(id.into()),
+                    "liked-artist" if !id.is_empty() => Page::LikedByArtist(id.into()),
                     "radio" if crate::util::station_uri(id).is_some() => Page::Radio(id.into()),
                     _ => return None,
                 }
@@ -1168,6 +1172,14 @@ mod section_loop_tests {
         assert_eq!(page.encode(), "user:alice");
         assert_eq!(Page::decode("user:alice"), Some(page));
         assert_eq!(Page::decode("user:"), None);
+    }
+
+    #[test]
+    fn an_artist_s_liked_songs_survive_being_remembered() {
+        let page = Page::LikedByArtist("art0".into());
+        assert_eq!(page.encode(), "liked-artist:art0");
+        assert_eq!(Page::decode("liked-artist:art0"), Some(page));
+        assert_eq!(Page::decode("liked-artist:"), None);
     }
 
     #[test]

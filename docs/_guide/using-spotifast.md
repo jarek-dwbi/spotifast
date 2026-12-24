@@ -842,6 +842,15 @@ You can replace it with other text instead.
 If Spotify refuses permission, sign in again and approve image uploads. If you
 use your own Client ID, authorize it again in Settings as well.
 
+## Your liked songs by an artist
+
+An artist's page shows a **Liked Songs** row under the Play button when you
+have liked songs by them: "You've liked 12 songs by …". Choose it to see just
+those songs, in Liked Songs' order, with Play, Shuffle and a filter; Play
+plays only them. The row counts the Liked Songs Spotifast has loaded so far
+and says "or more" until it has all of them. Opening the list loads the rest
+of Liked Songs once, as sorting Liked Songs does, and keeps it for next time.
+
 ## Profiles
 
 Open your own profile from the account menu at the top right (**Profile**),

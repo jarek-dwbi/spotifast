@@ -28,6 +28,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, id: &str) {
         Loadable::Loaded(artist) => {
             artist_hero(app, ui, artist, preview.as_deref());
             artist_actions(app, ui, artist);
+            liked_songs_row(app, ui, artist);
             // The same overview supplies both play counts and the upcoming release.
             app.actions
                 .push(Action::RequestPlayCounts(artist.uri.clone()));
@@ -518,6 +519,110 @@ fn artist_byline(
         ));
     }
     byline
+}
+
+/// How many of the loaded Liked Songs are by `artist_id`, counted once per
+/// change of Liked Songs rather than every frame.
+fn liked_count(app: &App, ui: &egui::Ui, artist_id: &str) -> usize {
+    let revision = app.library.liked.revision;
+    let id = egui::Id::new(("liked-by-artist-count", artist_id));
+    if let Some((seen, count)) = ui.data(|data| data.get_temp::<(u64, usize)>(id))
+        && seen == revision
+    {
+        return count;
+    }
+    let count = app
+        .library
+        .liked
+        .items
+        .iter()
+        .filter(|saved| super::collection::track_by_artist(&saved.track, artist_id))
+        .count();
+    ui.data_mut(|data| data.insert_temp(id, (revision, count)));
+    count
+}
+
+/// Spotify's "Liked Songs" row on an artist page: how many of the artist's
+/// songs you liked, opening just those. Hidden when there are none.
+fn liked_songs_row(app: &mut App, ui: &mut egui::Ui, artist: &Artist) {
+    let count = liked_count(app, ui, &artist.id);
+    if count == 0 {
+        return;
+    }
+    let palette = app.palette;
+    let locale = app.locale;
+    let complete = app.library.liked.is_complete();
+    let shown = u32::try_from(count).unwrap_or(u32::MAX);
+    let detail = if complete {
+        ngettext(
+            locale,
+            // Translators: {count} is a number of songs, {artist} a name.
+            "You've liked {count} song by {artist}",
+            "You've liked {count} songs by {artist}",
+            shown,
+        )
+    } else {
+        ngettext(
+            locale,
+            // Translators: Liked Songs is still loading, so there may be more.
+            "You've liked {count} or more songs by {artist}",
+            "You've liked {count} or more songs by {artist}",
+            shown,
+        )
+    }
+    .replace("{count}", &util::format_count(count as u64))
+    .replace("{artist}", &artist.name);
+    ui.add_space(6.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().min(440.0), 64.0),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &detail)
+    });
+    theme::focus_ring(ui, &response);
+    ui.painter().rect_filled(
+        rect,
+        theme::RADIUS as f32,
+        if response.hovered() || response.has_focus() {
+            palette.surface_hover
+        } else {
+            egui::Color32::TRANSPARENT
+        },
+    );
+    let cover = egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), egui::Vec2::splat(56.0));
+    super::sidebar::liked_cover(ui, cover, 4.0);
+    let left = cover.right() + 12.0;
+    let width = (rect.right() - left - 8.0).max(1.0);
+    for (text, y, font, color) in [
+        (
+            gettext(locale, "Liked Songs").into_owned(),
+            21.0,
+            theme::semibold(15.0),
+            palette.text,
+        ),
+        (
+            detail.clone(),
+            43.0,
+            theme::regular(13.0),
+            palette.secondary,
+        ),
+    ] {
+        let galley = widgets::ellipsized(ui, &text, font, color, width, 1);
+        ui.painter().galley(
+            egui::pos2(left, rect.top() + y - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+    }
+    if response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        app.actions
+            .push(Action::Open(Page::LikedByArtist(artist.id.clone())));
+    }
+    ui.add_space(6.0);
 }
 
 fn artist_actions(app: &mut App, ui: &mut egui::Ui, artist: &Artist) {
