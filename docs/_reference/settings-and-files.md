@@ -479,7 +479,7 @@ and `--demo-show` adds surfaces on top of it: a comma separated list of
 `collection-loading`, `shuffle-selected`, `shuffle-started`, `library-list`,
 `library-list-narrow`, `library-list-wide`, `library-grid`, `library-grid-narrow`,
 `library-grid-wide`, `eq-user-presets`, `start-in-tray`, `rtl`, `player-bar-spectrum`, `player-bar-waveform`,
-`lyrics-fullscreen-view`, `lyrics-fullscreen-instrumental`, `signed-out`, `connecting`,
+`lyrics-fullscreen-view`, `lyrics-fullscreen-instrumental`, `signed-out`, `connecting`, `connecting-trouble`,
 `waiting-for-browser`, `sign-in-returning`, `sign-in-malformed`, `sign-in-shared-retired`,
 `sign-in-unknown-client`, `sign-in-not-allowed`, `shared-grant`, and `own-app`. The Library variants show the list or cover grid with
 a normal, narrow, or wide sidebar and collapsed artwork for matching captures.
@@ -496,6 +496,7 @@ whose audio key Spotify refused. `audio-outputs` opens the device picker with sa
 outputs to choose from, as Spotifast's own output lists them.
 `signed-out` and `connecting` show the sign-in card, with the steps for
 registering Spotifast, before and while the session connects;
+`connecting-trouble` shows why connecting is held up;
 `waiting-for-browser` shows it while the browser is open.
 `sign-in-returning` shows it for a listener with a Client ID saved,
 `sign-in-malformed` with one that cannot be a Client ID, and

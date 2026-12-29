@@ -61,7 +61,7 @@ impl From<reqwest::Error> for ApiError {
         if error.is_decode() {
             Self::Decode(error.to_string())
         } else {
-            Self::Network(error.to_string())
+            Self::Network(crate::http::describe_error(&error))
         }
     }
 }

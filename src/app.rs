@@ -481,6 +481,8 @@ pub struct App {
     pub custom_themes: theme::Catalog,
 
     pub auth: AuthStatus,
+    /// What is holding up the connecting screen, while it still tries.
+    pub connect_trouble: Option<crate::backend::ConnectTrouble>,
     pub user: Option<User>,
     pub local_device_id: Option<String>,
     /// Ignore the previous local song until a Connect transfer reports its track.
@@ -1280,6 +1282,7 @@ impl App {
             theme_transition: fastframe_theme::Transition::default(),
             reveal_theme_changes: true,
             auth: AuthStatus::Starting,
+            connect_trouble: None,
             user: None,
             local_device_id: None,
             local_transfer_sequence: None,
@@ -2964,6 +2967,13 @@ impl App {
                 }
                 Event::Soloist(update) => self.on_soloist(update),
                 Event::Auth(status) => self.handle_auth(status),
+                Event::ConnectTrouble(trouble) => {
+                    // Only the connecting screen shows it: with one sign-in
+                    // ready, the other is checked in the background.
+                    if matches!(self.auth, AuthStatus::Starting | AuthStatus::Connecting) {
+                        self.connect_trouble = Some(trouble);
+                    }
+                }
                 Event::Playback(status) => self.handle_playback(status),
                 Event::NetworkStatus(reachable) => {
                     let became_reachable = !self.network_reachable && reachable;
@@ -3430,6 +3440,7 @@ impl App {
     }
 
     fn handle_auth(&mut self, status: AuthStatus) {
+        self.connect_trouble = None;
         match &status {
             AuthStatus::Connected { .. } => {
                 self.sign_in_url = None;
@@ -13521,6 +13532,10 @@ impl App {
             }
             Action::ApplyProxy => self.request_proxy(false),
             Action::ProxyEdited => self.proxy_form_edited = true,
+            Action::RetryConnect => {
+                self.connect_trouble = None;
+                self.backend.send(Command::RetryConnect);
+            }
             Action::CancelSignIn => {
                 self.backend.send(Command::CancelSignIn);
                 self.sign_in_url = None;

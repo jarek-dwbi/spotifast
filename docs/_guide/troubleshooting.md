@@ -94,6 +94,17 @@ the address `http://127.0.0.1:8989/login`, or has it with a difference, such as
 [Getting Started](/getting-started/#sign-in-with-it) covers the other
 messages the sign-in screen can show.
 
+## Connecting to Spotify… does not finish {#connecting}
+
+At startup Spotifast checks your saved sign-in with Spotify. If that takes
+longer than 15 seconds or fails, the screen says why and shows **Try again**.
+Spotifast also keeps trying by itself, and your sign-in is kept.
+
+- **Can't reach Spotify** or **Spotify hasn't answered yet**: check your
+  internet connection, VPN, firewall, antivirus and **Proxy Settings**.
+- **Spotify is limiting requests** or **has used up its Spotify request
+  quota**: wait. Spotifast connects once Spotify allows it.
+
 ## Spotify is being slow (rate limits) {#rate-limits}
 
 You may see this banner at the top of the page:

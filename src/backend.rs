@@ -112,6 +112,61 @@ pub enum AuthStatus {
     Refused(SignInProblem),
 }
 
+/// Why connecting with a saved sign-in is taking long. Spotifast keeps trying;
+/// the connecting screen says what is in the way meanwhile.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectTrouble {
+    /// Spotify has not answered yet.
+    Slow,
+    RateLimited,
+    QuotaExhausted,
+    /// Spotify could not be reached, with the technical reason.
+    Network(String),
+    Other(String),
+}
+
+impl From<&ApiError> for ConnectTrouble {
+    fn from(error: &ApiError) -> Self {
+        match error {
+            ApiError::RateLimited => Self::RateLimited,
+            ApiError::QuotaExhausted => Self::QuotaExhausted,
+            ApiError::Network(detail) => Self::Network(detail.clone()),
+            error => Self::Other(error.to_string()),
+        }
+    }
+}
+
+/// How long the connecting screen waits for an answer before it says so.
+const CONNECT_SLOW: Duration = Duration::from_secs(15);
+
+/// Waits for `request`, calling `slow` when it takes longer than `after`, and
+/// again as long after each `retry`. The request is never dropped: it may be
+/// renewing a grant whose old refresh token Spotify has already replaced.
+async fn noticing_delay<F: std::future::Future, S: std::future::Future>(
+    request: F,
+    after: Duration,
+    retry: &tokio::sync::Notify,
+    slow: impl Fn() -> S,
+) -> F::Output {
+    tokio::pin!(request);
+    let mut noticed = false;
+    let delay = tokio::time::sleep(after);
+    tokio::pin!(delay);
+    loop {
+        tokio::select! {
+            output = &mut request => return output,
+            () = &mut delay, if !noticed => {
+                noticed = true;
+                slow().await;
+            }
+            () = retry.notified() => {
+                noticed = false;
+                delay.as_mut().reset(tokio::time::Instant::now() + after);
+            }
+        }
+    }
+}
+
 /// Why Spotify turned a sign-in down, for the sign-in screen to explain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignInProblem {
@@ -755,6 +810,8 @@ pub enum Command {
         client_id: Option<String>,
     },
     CancelSignIn,
+    /// Checks a saved sign-in again now rather than after the next wait.
+    RetryConnect,
     SignOut,
     /// Authorize local playback on this computer (a separate browser grant).
     AuthorizePlayback,
@@ -1025,6 +1082,8 @@ pub enum Event {
         result: Result<Option<crate::playlist_cover::Cover>, String>,
     },
     Auth(AuthStatus),
+    /// Checking a saved sign-in is held up; it is still being retried.
+    ConnectTrouble(ConnectTrouble),
     Playback(LocalPlayback),
     /// Receivers seen on the local network that Spotify has not listed.
     Receivers(Vec<crate::zeroconf::Receiver>),
@@ -1871,6 +1930,8 @@ struct Worker {
     spotify_restore_started: bool,
     proxy_revision: u64,
     authorization_attempt: u64,
+    /// Wakes the sign-in checks waiting between tries.
+    retry_connect: Arc<tokio::sync::Notify>,
     session: watch::Sender<u64>,
     engine_config: EngineConfig,
     /// The resolved proxy handed to the current or in-flight engine connection.
@@ -2000,6 +2061,7 @@ impl Worker {
             spotify_restore_started: false,
             proxy_revision: 0,
             authorization_attempt: 0,
+            retry_connect: Arc::default(),
             session: watch::channel(0).0,
             dirs,
             engine_config,
@@ -2404,6 +2466,7 @@ impl Worker {
                     config,
                     client_id,
                 } => self.change_proxy(request, config, Some(client_id)),
+                Command::RetryConnect => self.retry_connect.notify_waiters(),
                 Command::CancelSignIn => {
                     self.authorization_attempt += 1;
                     if let Some(cancel) = self.cancel_signin.take() {
@@ -3149,14 +3212,30 @@ impl Worker {
         let gateway = Arc::clone(&self.api);
         let commands = self.commands.clone();
         let attempt = self.authorization_attempt;
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let retry = self.retry_connect.clone();
         tokio::spawn(async move {
+            let report = |trouble| {
+                let _ = events.send(Event::ConnectTrouble(trouble));
+                waker.wake();
+            };
             let mut wait = Duration::from_secs(2);
             let error = loop {
                 if !lease.current() {
                     let _ = commands.send(Command::SignInEnded { source, attempt });
                     return;
                 }
-                match crate::api::client::unseen(client.me()).await {
+                let request = crate::api::client::unseen(client.me());
+                let answer = noticing_delay(request, CONNECT_SLOW, &retry, || async {
+                    report(if client.cooling_down().await {
+                        ConnectTrouble::RateLimited
+                    } else {
+                        ConnectTrouble::Slow
+                    });
+                })
+                .await;
+                match answer {
                     Ok(user) => {
                         let _ = commands.send(Command::WebVerified {
                             source,
@@ -3171,8 +3250,15 @@ impl Worker {
                     Err(error) if error.status().is_some_and(|status| status < 500) => break error,
                     Err(error) => {
                         log::warn!("Spotify sign-in verification will retry: {error}");
-                        tokio::time::sleep(wait).await;
-                        wait = (wait * 2).min(Duration::from_secs(60));
+                        if lease.current() {
+                            report(ConnectTrouble::from(&error));
+                        }
+                        tokio::select! {
+                            () = tokio::time::sleep(wait) => {
+                                wait = (wait * 2).min(Duration::from_secs(60));
+                            }
+                            () = retry.notified() => wait = Duration::from_secs(2),
+                        }
                         if !matches!(gateway.state(source), SessionState::Authorizing) {
                             let _ = commands.send(Command::SignInEnded { source, attempt });
                             return;
@@ -8418,6 +8504,69 @@ mod authorization_tests {
             worker.api.state(ApiSource::Shared),
             SessionState::Unavailable
         );
+    }
+
+    /// A saved sign-in that cannot be checked says why instead of leaving the
+    /// connecting screen spinning, and Try again checks it at once.
+    #[test]
+    fn a_held_up_connection_says_why_and_retries_on_request() {
+        let (runtime, mut worker, events) = worker("connect-trouble");
+        let _entered = runtime.enter();
+        worker.http.block("proxy refused".into());
+        worker.on_web_signed_in(
+            ApiSource::Personal,
+            crate::auth::StoredToken {
+                client_id: "personal".into(),
+                refresh_token: "dummy-refresh".into(),
+                ..Default::default()
+            },
+        );
+        let expected = ConnectTrouble::Network("proxy refused".into());
+        let told = |within: Duration| {
+            let deadline = std::time::Instant::now() + within;
+            while std::time::Instant::now() < deadline {
+                // The checks only run while the runtime is driven.
+                runtime.block_on(tokio::time::sleep(Duration::from_millis(20)));
+                for event in events.try_iter() {
+                    if let Event::ConnectTrouble(trouble) = event {
+                        return Some(trouble);
+                    }
+                }
+            }
+            None
+        };
+        assert_eq!(told(Duration::from_secs(5)), Some(expected.clone()));
+        // The next automatic try is two seconds away.
+        assert_eq!(told(Duration::from_millis(100)), None);
+        worker.retry_connect.notify_waiters();
+        assert_eq!(told(Duration::from_secs(1)), Some(expected));
+        assert_eq!(
+            worker.api.state(ApiSource::Personal),
+            SessionState::Authorizing,
+            "the saved sign-in is kept and still being tried"
+        );
+    }
+
+    /// An answer that never comes is reported once, again after a retry, and
+    /// the request itself goes on.
+    #[tokio::test]
+    async fn a_silent_connection_is_reported_without_dropping_the_request() {
+        let retry = tokio::sync::Notify::new();
+        let reports = std::cell::Cell::new(0);
+        let (answer, request) = tokio::sync::oneshot::channel();
+        let waiting = noticing_delay(request, Duration::from_millis(20), &retry, || async {
+            reports.set(reports.get() + 1);
+        });
+        let listener = async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(reports.get(), 1);
+            retry.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert_eq!(reports.get(), 2);
+            answer.send("answered").unwrap();
+        };
+        let (output, ()) = tokio::join!(waiting, listener);
+        assert_eq!(output, Ok("answered"));
     }
 
     /// Choosing another app in Settings while it is the only grant, and

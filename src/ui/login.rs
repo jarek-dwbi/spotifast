@@ -3,7 +3,7 @@
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Rect, Stroke, Vec2, pos2};
 
 use crate::app::App;
-use crate::backend::{AuthStatus, SignInProblem};
+use crate::backend::{AuthStatus, ConnectTrouble, SignInProblem};
 use crate::i18n::gettext;
 use crate::model::Action;
 use crate::settings::ProxyMode;
@@ -287,6 +287,9 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
                 theme::spinner(ui, 18.0, palette.accent);
                 ui.add(egui::Label::new(galley).selectable(false));
             });
+            if let Some(trouble) = app.connect_trouble.clone() {
+                connect_trouble(app, ui, &trouble);
+            }
         }
         status => {
             let problem = match status {
@@ -366,6 +369,56 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
         proxy_fields(ui, app);
     }
     ui.data_mut(|data| data.insert_temp(proxy_id, proxy_open));
+}
+
+/// What is holding the connection up, and a way to try again now. Spotifast
+/// keeps trying by itself, so the spinner stays above it.
+fn connect_trouble(app: &mut App, ui: &mut egui::Ui, trouble: &ConnectTrouble) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let (message, detail) = match trouble {
+        ConnectTrouble::Slow => (
+            gettext(
+                locale,
+                "Spotify hasn't answered yet. Check your internet connection, VPN, firewall or proxy.",
+            ),
+            None,
+        ),
+        ConnectTrouble::Network(detail) => (
+            gettext(
+                locale,
+                "Can't reach Spotify. Check your internet connection, VPN, firewall or proxy.",
+            ),
+            Some(detail),
+        ),
+        ConnectTrouble::RateLimited => (
+            gettext(
+                locale,
+                "Spotify is limiting requests from your Client ID. Spotifast will connect once Spotify allows it.",
+            ),
+            None,
+        ),
+        ConnectTrouble::QuotaExhausted => (
+            gettext(
+                locale,
+                "Your Client ID has used up its Spotify request quota. Spotifast will connect once the quota resets.",
+            ),
+            None,
+        ),
+        ConnectTrouble::Other(detail) => (
+            gettext(locale, "Spotify couldn't confirm your sign-in."),
+            Some(detail),
+        ),
+    };
+    ui.add_space(6.0);
+    wrapped(ui, message, theme::regular(13.0), palette.danger);
+    if let Some(detail) = detail {
+        wrapped(ui, detail, theme::regular(12.0), palette.secondary);
+    }
+    ui.add_space(4.0);
+    if theme::pill_button(ui, &palette, &gettext(locale, "Try again"), false).clicked() {
+        app.actions.push(Action::RetryConnect);
+    }
 }
 
 /// The listener's own app's Client ID, kept in settings as Settings keeps it.
