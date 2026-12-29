@@ -1424,6 +1424,7 @@ pub enum Action {
     Reload(Page),
     SignIn,
     CancelSignIn,
+    RetryConnect,
     SignOut,
     /// Add, replace, or remove the optional personal Web API app.
     ConfigurePersonalWebApp,

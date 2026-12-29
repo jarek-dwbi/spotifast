@@ -135,6 +135,23 @@ fn apply_blocking_proxy(
     })
 }
 
+/// A failed request in words, with the underlying cause when it never got
+/// through: reqwest's own text leaves out why, such as a refused certificate.
+pub(crate) fn describe_error(error: &reqwest::Error) -> String {
+    let text = error.to_string();
+    if !error.is_connect() {
+        return text;
+    }
+    let mut cause = std::error::Error::source(error);
+    while let Some(deeper) = cause.and_then(std::error::Error::source) {
+        cause = Some(deeper);
+    }
+    match cause {
+        Some(cause) => format!("{text}: {cause}"),
+        None => text,
+    }
+}
+
 fn user_agent() -> &'static str {
     concat!("Spotifast/", env!("CARGO_PKG_VERSION"))
 }
@@ -161,6 +178,23 @@ mod tests {
         http.replace(build_client(&ProxyConfig::Off).unwrap());
         assert!(artwork.client().is_ok());
         assert!(api.client().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_says_why() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let error = build_client(&ProxyConfig::Off)
+            .unwrap()
+            .get(format!("http://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err();
+        let text = describe_error(&error);
+        assert!(text.len() > error.to_string().len(), "{text}");
+        assert!(text.contains("os error"), "{text}");
     }
 
     #[test]

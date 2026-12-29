@@ -351,7 +351,7 @@ async fn token_request(
         .form(form)
         .send()
         .await
-        .map_err(|error| TokenEndpointError::Unreachable(error.to_string()))?;
+        .map_err(|error| TokenEndpointError::Unreachable(crate::http::describe_error(&error)))?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     decode_token_response(status, &text)

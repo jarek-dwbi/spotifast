@@ -1403,6 +1403,14 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.auth = AuthStatus::Connecting;
                 app.user = None;
             }
+            // The same card when Spotify cannot be reached.
+            "connecting-trouble" => {
+                app.auth = AuthStatus::Connecting;
+                app.connect_trouble = Some(crate::backend::ConnectTrouble::Network(
+                    "error sending request: connection refused".into(),
+                ));
+                app.user = None;
+            }
             // The sign-in card for someone signing in again with their app,
             // and each way Spotify can turn a sign-in down.
             "sign-in-returning" => {
@@ -8385,6 +8393,11 @@ mod tests {
     fn the_sign_in_card_fits_what_it_shows_without_scrolling() {
         let (ctx, mut app) = accessible_app("sign-in-card");
         app.backend.set_offline(true);
+        // Shown only while connecting, with the longest explanation.
+        app.connect_trouble = Some(crate::backend::ConnectTrouble::Network(
+            "error sending request for url (https://accounts.spotify.com/api/token): connection refused"
+                .into(),
+        ));
         let states = [
             AuthStatus::SignedOut,
             AuthStatus::WaitingForBrowser {

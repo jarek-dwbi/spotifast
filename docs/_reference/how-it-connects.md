@@ -101,6 +101,11 @@ background through rate limits without showing the top bar's "Waiting for
 Spotify" spinner, since nothing on screen waits for it. A request waiting for
 shared access that turns out not to exist goes to the personal app.
 
+When no sign-in is verified yet, the connecting screen names what holds the
+check up, once a try fails or goes 15 seconds without an answer. **Try again**
+skips the wait before the next try. A try in progress is never cancelled,
+because it may be renewing the grant.
+
 Web API sign-in opens the browser only after its local callback port is available. If
 port 8989 is occupied, the sign-in screen keeps the error visible. Close the
 app using that port, then choose **Try again**. Since 0.13.2, playback setup
