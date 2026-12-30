@@ -39,6 +39,17 @@ const REMOTE_POLL_MIN: Duration = Duration::from_secs(15);
 /// not held to `REMOTE_POLL_MIN`, so the result is confirmed before the
 /// optimistic holds run out.
 const REMOTE_COMMAND_WINDOW: Duration = Duration::from_secs(10);
+/// While this computer plays or holds a song. Its own player reports every
+/// change, and Spotify pushes a takeover by another device, so the poll only
+/// catches what a lost push would have said.
+const REMOTE_POLL_LOCAL: Duration = Duration::from_secs(180);
+/// While nothing plays elsewhere and Spotify pushes changes. Shorter than
+/// `REMOTE_FRESH`, so a song paused on another device stays on show.
+const REMOTE_POLL_PUSHED: Duration = Duration::from_secs(50);
+/// How old the shown queue may grow. This computer's player reports its own
+/// song changes, and each one reads the queue again.
+const QUEUE_FRESH: Duration = Duration::from_secs(20);
+const QUEUE_FRESH_LOCAL: Duration = Duration::from_secs(60);
 /// With nobody able to see the window and nothing playing anywhere.
 const REMOTE_POLL_UNSEEN: Duration = Duration::from_secs(30);
 const REMOTE_FRESH: Duration = Duration::from_secs(60);
@@ -515,6 +526,9 @@ pub struct App {
     pub local: LocalState,
     pub remote: Option<RemoteSnapshot>,
     remote_polled_at: Instant,
+    /// The next poll was asked for, so it keeps to the usual pace instead of
+    /// waiting out the longer gaps that Spotify's pushes allow.
+    remote_poll_wanted: bool,
     remote_poll_pending: bool,
     /// When a poll last went out early for the end of a song on another
     /// device.
@@ -1308,6 +1322,7 @@ impl App {
             local: LocalState::default(),
             remote: None,
             remote_polled_at: Instant::now() - REMOTE_POLL_UNSEEN,
+            remote_poll_wanted: true,
             remote_poll_pending: false,
             remote_end_polled_at: None,
             remote_command_at: None,
@@ -1889,6 +1904,11 @@ impl App {
                 .is_some_and(|key| self.saved_recordings.contains(key))
         {
             Some(true)
+        } else if exact.is_none()
+            && uri.starts_with("spotify:track:")
+            && self.liked_songs.knows_all()
+        {
+            Some(false)
         } else {
             exact
         }
@@ -4416,7 +4436,13 @@ impl App {
         {
             self.backend.api(ApiRequest::Track { id: id.clone() });
         }
-        self.request_contains(vec![now.uri.clone()]);
+        if now.local {
+            // The poll tells which playlist or album the song plays from,
+            // which another device may have chosen. Skipping through songs
+            // moves this along, so only the last one is asked about.
+            self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
+        }
+        self.ask_contains(vec![now.uri.clone()]);
         if let Some(url) = now.art_small.or(now.art_url) {
             self.tint_for(Some(&url));
         }
@@ -4700,11 +4726,16 @@ impl App {
                 self.refresh_devices();
             }
             let playlist_open = self.settings.winamp_window && self.settings.playlist_open;
+            let queue_fresh = if self.local_ready && self.local.is_active() {
+                QUEUE_FRESH_LOCAL
+            } else {
+                QUEUE_FRESH
+            };
             if (self.show_queue_panel || matches!(self.page(), Page::Queue) || playlist_open)
                 && !self.queue.is_loading()
                 && self
                     .queue_fetched_at
-                    .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
+                    .is_none_or(|at| at.elapsed() > queue_fresh)
             {
                 self.refresh_queue(false);
             }
@@ -7249,7 +7280,8 @@ impl App {
                 self.load_new_release_page(true);
             }
             Page::LikedSongs => {
-                self.refresh_liked_songs();
+                // Asked for by hand: read every song again.
+                self.read_liked_songs_again(true);
                 return;
             }
             Page::Albums => self.library.albums.reset(),
@@ -7348,6 +7380,7 @@ impl App {
         // arriving while it is pending remains for a follow-up.
         self.remote_pushed_at = None;
         self.remote_poll_pending = true;
+        self.remote_poll_wanted = false;
         self.remote_polled_at = Instant::now();
         self.remote_poll_seq += 1;
         self.backend.api(ApiRequest::PlaybackState {
@@ -8046,7 +8079,18 @@ impl App {
         }
     }
 
-    pub fn request_contains(&mut self, uris: Vec<String>) {
+    /// Asks which of these are saved, as far as it is not known already:
+    /// with all Liked Songs loaded, a song is in that list or it is not.
+    pub fn request_contains(&mut self, mut uris: Vec<String>) {
+        if self.liked_songs.knows_all() {
+            uris.retain(|uri| !uri.starts_with("spotify:track:"));
+        }
+        self.ask_contains(uris);
+    }
+
+    /// Asks Spotify even about songs missing from Liked Songs. The playing
+    /// song goes here: Spotify may list it under another address.
+    fn ask_contains(&mut self, uris: Vec<String>) {
         let mut batch = Vec::new();
         for uri in uris {
             if uri.is_empty()
@@ -8278,10 +8322,12 @@ impl App {
                         self.request_account_caches();
                     }
                     self.user = Some(user);
+                    // The saved list answers for the hearts on every row.
+                    self.ensure_liked_songs();
                     let page = self.page().clone();
                     self.ensure_loaded(page);
                     if let Some(now) = self.now_playing() {
-                        self.request_contains(vec![now.uri]);
+                        self.ask_contains(vec![now.uri]);
                     }
                 }
                 Err(error) => {
@@ -9482,6 +9528,7 @@ impl App {
                         self.saved_writes.remove(uri);
                     }
                 }
+                let out_of_quota = matches!(result, Err(crate::api::ApiError::QuotaExhausted));
                 match result {
                     Ok(()) => {
                         for uri in &current_uris {
@@ -9538,7 +9585,10 @@ impl App {
                 if self.liked_songs.cache_checked && self.liked_songs.has_confirmed_changes() {
                     self.sync_liked_songs();
                     self.checkpoint_liked_songs(true);
-                    self.liked_recheck_at = Some(Instant::now() + Duration::from_secs(5));
+                    // A refused change left nothing on Spotify to confirm.
+                    if !out_of_quota {
+                        self.liked_recheck_at = Some(Instant::now() + Duration::from_secs(5));
+                    }
                 }
             }
             ApiResponse::Contains { uris, result } => {
@@ -10056,6 +10106,7 @@ impl App {
     /// not put a follow-up poll off.
     fn poll_remote_soon(&mut self) {
         self.remote_polled_at = Instant::now() - REMOTE_POLL_UNSEEN + Duration::from_millis(700);
+        self.remote_poll_wanted = true;
     }
 
     // ---- navigation ------------------------------------------------------------
@@ -15129,15 +15180,25 @@ impl App {
 
     /// The regular gap between playback polls: never shorter than
     /// `REMOTE_POLL_MIN`, except within `REMOTE_COMMAND_WINDOW` of a command
-    /// or a switch to another device.
+    /// or a switch to another device. While the playback session is up,
+    /// Spotify pushes other devices' changes, and polls are rarer still.
     fn regular_poll_interval(&self) -> Duration {
         let floor = if self
             .remote_command_at
             .is_some_and(|at| at.elapsed() < REMOTE_COMMAND_WINDOW)
         {
             Duration::ZERO
-        } else {
+        } else if !self.local_ready || self.remote_poll_wanted {
             REMOTE_POLL_MIN
+        } else if self.local.is_active() {
+            REMOTE_POLL_LOCAL
+        } else if self
+            .remote_elsewhere()
+            .is_some_and(|remote| remote.state.is_playing)
+        {
+            REMOTE_POLL_MIN
+        } else {
+            REMOTE_POLL_PUSHED
         };
         self.connected_repaint_interval().max(floor)
     }
@@ -15373,12 +15434,20 @@ impl App {
     }
 
     fn refresh_liked_songs(&mut self) {
+        self.read_liked_songs_again(false);
+    }
+
+    fn read_liked_songs_again(&mut self, full: bool) {
         if !self.liked_songs.cache_checked {
             self.ensure_liked_songs();
             return;
         }
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.liked_songs.start_refresh(self.load_generation);
+        if full {
+            self.liked_songs.start_full_refresh(self.load_generation);
+        } else {
+            self.liked_songs.start_refresh(self.load_generation);
+        }
         self.library.liked.loading = true;
         self.load_more(Page::LikedSongs);
     }
@@ -29004,12 +29073,79 @@ mod tests {
         assert_eq!(app.remote_poll_interval(), (REMOTE_POLL_IDLE, false));
     }
 
+    /// With the playback session up, this computer's player and Spotify's
+    /// pushes tell what changed, so the poll is only a safety net. Asking for
+    /// a poll, or music on another device, brings the usual pace back.
+    #[test]
+    fn polls_are_rare_while_spotify_pushes_changes() {
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.poll_remote(false);
+        assert_eq!(app.remote_poll_interval(), (REMOTE_POLL_PUSHED, false));
+        assert!(REMOTE_POLL_PUSHED < REMOTE_FRESH);
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:a".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        assert_eq!(app.remote_poll_interval(), (REMOTE_POLL_LOCAL, false));
+        app.poll_remote_soon();
+        assert_eq!(app.remote_poll_interval(), (REMOTE_POLL_IDLE, false));
+
+        app.poll_remote(false);
+        app.local = LocalState::default();
+        app.remote = Some(RemoteSnapshot {
+            state: PlaybackState {
+                is_playing: true,
+                item: Some(queued_song("spotify:track:b")),
+                ..Default::default()
+            },
+            received_at: Instant::now(),
+        });
+        assert_eq!(app.remote_poll_interval(), (REMOTE_POLL_MIN, false));
+    }
+
+    /// A song that starts here is polled for once, for the playlist it plays
+    /// from; skipping through several asks after the last.
+    #[test]
+    fn a_new_local_song_plans_one_poll() {
+        let mut app = headless_app();
+        app.backend.set_offline(true);
+        app.auth = AuthStatus::Connected {
+            username: "alice".into(),
+        };
+        app.local_ready = true;
+        app.poll_remote(false);
+        app.remote_poll_pending = false;
+        for (sequence, uri) in ["spotify:track:a", "spotify:track:b"].iter().enumerate() {
+            app.local = LocalState {
+                playback: Playback::Playing,
+                track: Some(crate::player::LocalTrack {
+                    uri: uri.to_string(),
+                    ..Default::default()
+                }),
+                track_sequence: sequence as u64 + 1,
+                ..Default::default()
+            };
+            app.on_now_playing_changed();
+        }
+        let due = app.remote_recheck_at.expect("a poll is planned");
+        assert!(due > Instant::now() + REMOTE_RECHECK / 2);
+        app.poll_remote_if_due();
+        assert!(!app.remote_poll_pending, "nothing besides the planned poll");
+    }
+
     /// A command or switch another device accepted keeps the usual pace for a
     /// while, so a lagging answer is checked again before the optimistic hold
     /// ends. A refused command does not.
     #[test]
     fn a_remote_command_keeps_the_usual_poll_pace_for_a_while() {
         let mut app = headless_app();
+        // No playback session, so no pushes to rely on.
+        app.local_ready = false;
         app.auth = AuthStatus::Connected {
             username: "alice".into(),
         };
@@ -29055,6 +29191,8 @@ mod tests {
     #[test]
     fn a_remote_song_end_is_polled_early_once() {
         let mut app = headless_app();
+        // No playback session, so no pushes to rely on.
+        app.local_ready = false;
         app.auth = AuthStatus::Connected {
             username: "alice".into(),
         };
@@ -36946,6 +37084,54 @@ mod tests {
             result: Ok(vec![false]),
         });
         assert_eq!(app.is_saved("spotify:track:new"), Some(true));
+    }
+
+    /// With every liked song known, a page of songs needs no request for its
+    /// hearts. Other kinds, and the playing song, are still asked about.
+    #[test]
+    fn hearts_come_from_the_complete_liked_list() {
+        let mut app = cached_liked_app();
+        app.saved.insert("spotify:track:0".into(), true);
+        app.request_contains(vec![
+            "spotify:track:0".into(),
+            "spotify:track:other".into(),
+            "spotify:album:a".into(),
+        ]);
+        assert_eq!(
+            app.saved_pending.iter().collect::<Vec<_>>(),
+            ["spotify:album:a"]
+        );
+        assert_eq!(app.is_saved("spotify:track:0"), Some(true));
+        assert_eq!(app.is_saved("spotify:track:other"), Some(false));
+        assert_eq!(app.is_saved("spotify:album:a"), None);
+        app.ask_contains(vec!["spotify:track:other".into()]);
+        assert!(app.saved_pending.contains("spotify:track:other"));
+
+        // A list still missing pages answers for nothing.
+        let mut partial = headless_app();
+        partial.backend.set_offline(true);
+        partial.request_contains(vec!["spotify:track:other".into()]);
+        assert!(partial.saved_pending.contains("spotify:track:other"));
+        assert_eq!(partial.is_saved("spotify:track:other"), None);
+    }
+
+    /// A like refused for want of quota does not go on to ask for the list.
+    #[test]
+    fn a_like_refused_by_the_quota_is_undone_without_another_request() {
+        let mut app = cached_liked_app();
+        for (error, recheck) in [
+            (crate::api::ApiError::QuotaExhausted, false),
+            (crate::api::ApiError::Network("lost".into()), true),
+        ] {
+            app.set_saved("spotify:track:new".into(), true);
+            app.handle_api(ApiResponse::SavedChanged {
+                uris: vec!["spotify:track:new".into()],
+                saved: true,
+                result: Err(error),
+            });
+            assert_eq!(app.is_saved("spotify:track:new"), Some(false));
+            assert_eq!(app.liked_recheck_at.is_some(), recheck);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Account-scoped Liked Songs metadata and optimistic edits.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,8 @@ struct Change {
 struct Refresh {
     rows: PagedList<SavedTrack>,
     through: usize,
+    /// Read every row again instead of joining the new rows to known ones.
+    full: bool,
 }
 
 /// What the last [`LikedSongs::sync_view`] made of the view. While nothing
@@ -109,12 +111,93 @@ impl LikedSongs {
         self.refresh.is_some()
     }
 
+    /// Reads the newest page again, and more only until the rows already
+    /// known provably continue it.
     pub fn start_refresh(&mut self, generation: u64) {
+        self.begin_refresh(generation, false);
+    }
+
+    /// Reads every loaded row again, one request for each 50 songs.
+    pub fn start_full_refresh(&mut self, generation: u64) {
+        self.begin_refresh(generation, true);
+    }
+
+    fn begin_refresh(&mut self, generation: u64, full: bool) {
         self.generation = generation;
         self.refresh = Some(Refresh {
             rows: PagedList::default(),
             through: self.server.items.len().max(50),
+            full,
         });
+    }
+
+    /// Whether every liked song is known, so a song missing from the list
+    /// is not liked.
+    pub fn knows_all(&self) -> bool {
+        self.cache_checked && self.server.is_complete() && self.server.windows.is_empty()
+    }
+
+    /// The refreshed rows continued with the older rows already known, when
+    /// Spotify's total proves that nothing else changed below them.
+    ///
+    /// Likes are listed newest first, so a new like shows up among the
+    /// refreshed rows and moves the rest down. The last refreshed row must be
+    /// a known row with the same date, and the joined list must be exactly as
+    /// long as Spotify says. A removal further down on another device breaks
+    /// the count, and the refresh reads on until it has passed it.
+    fn joined(&self, fresh: &PagedList<SavedTrack>) -> Option<PagedList<SavedTrack>> {
+        let known = &self.server;
+        if !known.loaded_once
+            || known.base_offset != 0
+            || known.window_request.is_some()
+            || !known.windows.is_empty()
+        {
+            return None;
+        }
+        let total = fresh.total? as usize;
+        let not_loaded = (known.total? as usize).checked_sub(known.items.len())?;
+        let last = fresh.items.last()?;
+        track_timestamp(last)?;
+        let anchor = known
+            .items
+            .iter()
+            .position(|item| item.track.uri == last.track.uri && item.added_at == last.added_at)?;
+        let refreshed: HashSet<&str> = fresh
+            .items
+            .iter()
+            .map(|item| item.track.uri.as_str())
+            .collect();
+        let older: Vec<&SavedTrack> = known.items[anchor + 1..]
+            .iter()
+            .filter(|item| !refreshed.contains(item.track.uri.as_str()))
+            .collect();
+        // Songs unliked here are gone from Spotify's list too, unless it has
+        // not caught up with the change yet.
+        let unliked = |item: &SavedTrack| {
+            self.changes
+                .get(&item.track.uri)
+                .is_some_and(|change| change.confirmed && !change.saved)
+        };
+        let removed = older.iter().filter(|item| unliked(item)).count();
+        let length = fresh.items.len() + older.len() + not_loaded;
+        let without_unliked = if length - removed == total {
+            true
+        } else if length == total {
+            false
+        } else {
+            return None;
+        };
+        let mut items = fresh.items.clone();
+        items.extend(
+            older
+                .into_iter()
+                .filter(|item| !(without_unliked && unliked(item)))
+                .cloned(),
+        );
+        let next_offset = (not_loaded > 0).then_some(items.len() as u32);
+        let mut joined = PagedList::default();
+        joined.restore_cached(items, total as u32, next_offset);
+        Some(joined)
     }
 
     pub fn request_offset(&mut self) -> Option<u32> {
@@ -137,12 +220,21 @@ impl LikedSongs {
     /// Keep the last usable rows until a refreshed prefix is equally useful.
     /// Returns whether another refresh page is needed immediately.
     pub fn absorb(&mut self, offset: u32, page: Page<SavedTrack>, now: i64) -> bool {
-        if let Some(refresh) = &mut self.refresh {
+        if let Some(mut refresh) = self.refresh.take() {
             refresh.rows.absorb(offset, page);
             if refresh.rows.items.len() < refresh.through && refresh.rows.next_offset.is_some() {
-                return true;
+                let joined = if refresh.full {
+                    None
+                } else {
+                    self.joined(&refresh.rows)
+                };
+                let Some(joined) = joined else {
+                    self.refresh = Some(refresh);
+                    return true;
+                };
+                refresh.rows = joined;
             }
-            self.server = self.refresh.take().expect("refresh exists").rows;
+            self.server = refresh.rows;
             self.synced = None;
             self.refreshed_at = now;
             self.saved_through = None;
@@ -516,6 +608,145 @@ mod tests {
         songs.sync_view(&mut view);
         assert_eq!(view.items.len(), 100);
         assert_eq!(view.items[0].track.name, "Updated");
+    }
+
+    /// Spotify's list, newest like first, answering in pages of 50.
+    struct Library(Vec<SavedTrack>);
+
+    impl Library {
+        fn new(count: u32) -> Self {
+            Self((0..count).map(|n| Self::song(n, count - n)).collect())
+        }
+
+        fn song(n: u32, minute: u32) -> SavedTrack {
+            let start: jiff::Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+            let added = start + jiff::SignedDuration::from_mins(minute.into());
+            item_with_date(n, &added.to_string())
+        }
+
+        /// Reads until the refresh is satisfied; returns the requests spent.
+        fn refresh(&self, songs: &mut LikedSongs, generation: u64, full: bool) -> usize {
+            if full {
+                songs.start_full_refresh(generation);
+            } else {
+                songs.start_refresh(generation);
+            }
+            let mut requests = 0;
+            loop {
+                let offset = songs.request_offset().expect("a page to ask for");
+                requests += 1;
+                let from = offset as usize;
+                let to = (from + 50).min(self.0.len());
+                let page = Page {
+                    offset,
+                    limit: 50,
+                    total: self.0.len() as u32,
+                    next: (to < self.0.len()).then(|| "next".into()),
+                    items: self.0[from..to].to_vec(),
+                };
+                if !songs.absorb(offset, page, 10_000) {
+                    assert!(!songs.refreshing());
+                    return requests;
+                }
+            }
+        }
+
+        fn assert_shown_by(&self, songs: &mut LikedSongs) {
+            let mut view = PagedList::default();
+            songs.sync_view(&mut view);
+            let shown: Vec<_> = view.items.iter().map(|item| &item.track.uri).collect();
+            let held: Vec<_> = self.0.iter().map(|item| &item.track.uri).collect();
+            assert_eq!(shown, held);
+            assert!(view.is_complete());
+        }
+
+        /// Loads the whole library, however many requests that takes.
+        fn load(&self) -> LikedSongs {
+            let mut songs = LikedSongs {
+                cache_checked: true,
+                ..Default::default()
+            };
+            songs.server.loaded_once = true;
+            songs.server.items = self.0.clone();
+            songs.server.total = Some(self.0.len() as u32);
+            songs.server.next_offset = None;
+            songs
+        }
+    }
+
+    /// 3,670 liked songs used to cost 74 requests after every like.
+    #[test]
+    fn a_like_or_unlike_costs_one_request_in_a_large_library() {
+        let mut library = Library::new(3_670);
+        let mut songs = library.load();
+        assert_eq!(library.refresh(&mut songs, 1, true), 74, "read in full");
+        assert_eq!(library.refresh(&mut songs, 2, false), 1, "nothing new");
+        library.assert_shown_by(&mut songs);
+
+        let liked = Library::song(9_000, 9_000);
+        songs.change(liked.track.uri.clone(), true, liked.track.clone());
+        songs.confirm(&liked.track.uri, true, true);
+        library.0.insert(0, liked);
+        assert_eq!(library.refresh(&mut songs, 3, false), 1, "a like");
+        assert!(!songs.has_confirmed_changes());
+        library.assert_shown_by(&mut songs);
+
+        let unliked = library.0.remove(2_000);
+        songs.change(unliked.track.uri.clone(), false, unliked.track.clone());
+        songs.confirm(&unliked.track.uri, false, true);
+        assert_eq!(library.refresh(&mut songs, 4, false), 1, "an old unlike");
+        assert!(!songs.has_confirmed_changes());
+        library.assert_shown_by(&mut songs);
+    }
+
+    #[test]
+    fn a_lagging_answer_after_an_unlike_keeps_the_song_hidden() {
+        let library = Library::new(500);
+        let mut songs = library.load();
+        let unliked = library.0[300].clone();
+        songs.change(unliked.track.uri.clone(), false, unliked.track.clone());
+        songs.confirm(&unliked.track.uri, false, true);
+        assert_eq!(library.refresh(&mut songs, 2, false), 1);
+        let mut view = PagedList::default();
+        songs.sync_view(&mut view);
+        assert_eq!(view.items.len(), 499);
+        assert!(
+            !view
+                .items
+                .iter()
+                .any(|item| item.track.uri == unliked.track.uri)
+        );
+    }
+
+    /// Changes made on another device are still found: the count gives a
+    /// removal away, and the refresh reads on until it has passed it.
+    #[test]
+    fn changes_from_another_device_are_found() {
+        let mut library = Library::new(500);
+        let mut songs = library.load();
+        library.0.remove(120);
+        assert_eq!(library.refresh(&mut songs, 2, false), 3, "a removal");
+        library.assert_shown_by(&mut songs);
+
+        // A removal hidden behind a new like, so the total is unchanged.
+        library.0.remove(220);
+        library.0.insert(0, Library::song(9_000, 9_000));
+        assert_eq!(library.refresh(&mut songs, 3, false), 5);
+        library.assert_shown_by(&mut songs);
+
+        // An old song unliked and liked again moves to the top.
+        let again = library.0.remove(400);
+        let n = again.track.uri.rsplit(':').next().unwrap().parse().unwrap();
+        library.0.insert(0, Library::song(n, 9_001));
+        assert_eq!(library.refresh(&mut songs, 4, false), 1);
+        library.assert_shown_by(&mut songs);
+
+        // More new likes than one page holds.
+        for n in 0..70 {
+            library.0.insert(0, Library::song(10_000 + n, 10_000 + n));
+        }
+        assert_eq!(library.refresh(&mut songs, 5, false), 2);
+        library.assert_shown_by(&mut songs);
     }
 
     #[test]

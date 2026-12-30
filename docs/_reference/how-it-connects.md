@@ -169,7 +169,22 @@ browser approval. Upgrading to protected storage does not itself require
 signing in again.
 
 Each personal app has its own Development Mode quota; a shared grant shares
-its app's quota with everyone still signed in through it. Playback state is
+its app's quota with everyone still signed in through it. When Spotify says a
+quota is used up, or asks for a wait of more than 30 seconds, Spotifast sends
+no more requests to that endpoint until the time Spotify gave, and the log
+lists how many requests went to each endpoint since sign-in.
+
+After a like, and when Liked Songs is older than 15 minutes, only the newest
+page is read, not the whole list. Older rows are kept when Spotify's total
+shows that nothing else changed below; otherwise reading goes on until it
+does. Refreshing the page by hand reads every song again. Once all Liked Songs
+are loaded, the hearts in other lists come from there, without a request; only
+the playing song is still checked with Spotify.
+
+While local playback is connected, Spotify pushes changes on other devices, so
+playback state is checked only when a new song starts here, every three
+minutes while this computer's player is active, and every 50 seconds while
+nothing plays. Otherwise, and while another device plays, it is
 checked every 15
 seconds, every 20 while this computer's player is active, every 30 while the
 window cannot be seen and nothing plays, every 4 while the window is visible

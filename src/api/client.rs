@@ -4,7 +4,7 @@
 //! concurrency, honors `Retry-After`, and formats API errors. The gateway
 //! handles capability differences before dispatch.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,6 +24,9 @@ const MAX_IN_FLIGHT: usize = 6;
 const MAX_BACKGROUND_IN_FLIGHT: usize = 4;
 const RATE_LIMIT_RETRIES: u32 = 3;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// How long an exhausted quota holds requests back when Spotify's answer
+/// does not say.
+const QUOTA_WAIT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Error)]
 pub enum ApiError {
@@ -80,6 +83,66 @@ fn is_quota_exhausted(body: &str) -> bool {
 fn logged_path(path: &str) -> &str {
     let path = path.strip_prefix(BASE_URL).unwrap_or(path);
     path.split('?').next().unwrap_or_default()
+}
+
+/// The kind of request a quota is counted for: the method and path, with
+/// identifiers left out.
+fn endpoint(method: &Method, path: &str) -> String {
+    let mut name = method.to_string();
+    name.push(' ');
+    let mut identifier = false;
+    for part in logged_path(path).split('/').skip(1) {
+        name.push('/');
+        name.push_str(if identifier { "{id}" } else { part });
+        identifier = !identifier
+            && matches!(
+                part,
+                "albums" | "artists" | "episodes" | "playlists" | "shows" | "tracks"
+            );
+    }
+    name
+}
+
+/// Endpoints Spotify told to stay away for a while, and what was sent.
+#[derive(Default)]
+struct Quota {
+    blocked: HashMap<String, (Instant, ApiError)>,
+    sent: BTreeMap<String, u32>,
+}
+
+impl Quota {
+    /// The refusal that still stands for an endpoint.
+    fn refusal(&mut self, endpoint: &str) -> Option<ApiError> {
+        let (until, error) = self.blocked.get(endpoint)?;
+        if *until > Instant::now() {
+            return Some(error.clone());
+        }
+        self.blocked.remove(endpoint);
+        None
+    }
+
+    fn block(&mut self, endpoint: &str, wait: Duration, error: ApiError) {
+        // A wait too long to represent is no reason to panic or to ask on.
+        let now = Instant::now();
+        let until = now
+            .checked_add(wait)
+            .unwrap_or(now + Duration::from_secs(24 * 60 * 60));
+        self.blocked.insert(endpoint.to_owned(), (until, error));
+    }
+
+    fn sent(&mut self, endpoint: &str) {
+        *self.sent.entry(endpoint.to_owned()).or_default() += 1;
+    }
+
+    /// What was sent, the busiest endpoint first.
+    fn summary(&self) -> String {
+        let mut sent: Vec<_> = self.sent.iter().collect();
+        sent.sort_by(|a, b| b.1.cmp(a.1));
+        sent.into_iter()
+            .map(|(endpoint, count)| format!("{endpoint} x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Where bearer tokens come from.
@@ -385,6 +448,7 @@ pub struct ApiClient {
     queue_writes: tokio::sync::Mutex<()>,
     cooldown_until: tokio::sync::Mutex<Instant>,
     partner_cooldown_until: tokio::sync::Mutex<Instant>,
+    quota: Mutex<Quota>,
     search_limit: u32,
     artist_albums_limit: u32,
     source: ApiSource,
@@ -410,6 +474,7 @@ impl ApiClient {
             queue_writes: tokio::sync::Mutex::new(()),
             cooldown_until: tokio::sync::Mutex::new(Instant::now()),
             partner_cooldown_until: tokio::sync::Mutex::new(Instant::now()),
+            quota: Mutex::new(Quota::default()),
             search_limit,
             artist_albums_limit,
             source,
@@ -526,6 +591,10 @@ impl ApiClient {
         *until = (*until).max(Instant::now() + wait);
     }
 
+    fn quota(&self) -> std::sync::MutexGuard<'_, Quota> {
+        self.quota.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     // ---- transport -------------------------------------------------------
 
     async fn send(
@@ -562,6 +631,7 @@ impl ApiClient {
         // alive for that whole wait, not only while bytes are on the wire.
         let _activity = ActivityGuard::begin(&self.activity);
 
+        let endpoint = endpoint(&method, path);
         let mut attempt = 0;
         let queue_write = method == Method::POST && path == "/me/player/queue";
         loop {
@@ -574,6 +644,11 @@ impl ApiClient {
             // After the permit: a 429 answered while this request queued has
             // extended the cooldown, and sending now would only earn another.
             self.wait_for_cooldown().await;
+            // Spotify said when to come back; asking before that only earns
+            // the same refusal. Other endpoints have limits of their own.
+            if let Some(refusal) = self.quota().refusal(&endpoint) {
+                return Err(refusal);
+            }
             let token = provider.access_token().await?;
             let mut request = self
                 .http
@@ -591,6 +666,7 @@ impl ApiClient {
             } else if matches!(method, Method::PUT | Method::POST | Method::DELETE) {
                 request = request.header(reqwest::header::CONTENT_LENGTH, "0");
             }
+            self.quota().sent(&endpoint);
             let response = request.send().await?;
             let status = response.status();
 
@@ -600,24 +676,40 @@ impl ApiClient {
                 continue;
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let wait = response
+                let asked = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.parse::<u64>().ok())
-                    .map_or(Duration::from_secs(1), Duration::from_secs);
+                    .map(Duration::from_secs);
                 let text = response.text().await.unwrap_or_default();
                 if is_quota_exhausted(&text) {
+                    let wait = asked.unwrap_or(QUOTA_WAIT);
+                    let mut quota = self.quota();
+                    log::warn!(
+                        "Spotify quota exhausted source={} endpoint={endpoint:?} wait={wait:?} \
+                         sent since sign-in: {}",
+                        self.source,
+                        quota.summary()
+                    );
+                    quota.block(&endpoint, wait, ApiError::QuotaExhausted);
                     return Err(ApiError::QuotaExhausted);
+                }
+                let wait = asked.unwrap_or(Duration::from_secs(1));
+                if wait > MAX_RETRY_AFTER && !queue_write {
+                    // Too long to keep anyone waiting, and an earlier retry
+                    // would only be refused again.
+                    log::warn!(
+                        "Spotify rate limit source={} endpoint={endpoint:?} wait={wait:?}",
+                        self.source
+                    );
+                    self.activity.note_rate_limit(self.source);
+                    self.quota().block(&endpoint, wait, ApiError::RateLimited);
+                    return Err(ApiError::RateLimited);
                 }
                 // A rejected queue append is safe to retry. Keep its place
                 // in the write lock and honor the full server-requested wait.
                 // Other requests retain their existing bounded retry policy.
-                let wait = if queue_write {
-                    wait
-                } else {
-                    wait.min(MAX_RETRY_AFTER)
-                };
                 log::warn!("Spotify rate limit source={} wait={wait:?}", self.source);
                 self.activity.note_rate_limit(self.source);
                 log::info!(
@@ -2074,6 +2166,114 @@ mod tests {
             resumed.body(),
             json!({ "uris": ["spotify:track:b"], "position_ms": 42_000 })
         );
+    }
+
+    #[test]
+    fn endpoints_are_named_without_identifiers() {
+        for (path, name) in [
+            ("/me/tracks", "GET /me/tracks"),
+            ("/me/player/queue?x=1", "GET /me/player/queue"),
+            ("/playlists/abc/items", "GET /playlists/{id}/items"),
+            ("https://api.spotify.com/v1/tracks/abc", "GET /tracks/{id}"),
+        ] {
+            assert_eq!(endpoint(&Method::GET, path), name);
+        }
+    }
+
+    /// Answers each request with the next reply and counts them.
+    async fn answering(
+        replies: Vec<String>,
+    ) -> (ApiClient, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = asked.clone();
+        let server = tokio::spawn(async move {
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                counted.fetch_add(1, Ordering::SeqCst);
+                let mut bytes = [0u8; 4096];
+                assert!(socket.read(&mut bytes).await.unwrap() > 0);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut client = ApiClient::new(
+            http.clone(),
+            Arc::new(NetActivity::default()),
+            20,
+            50,
+            ApiSource::Personal,
+        );
+        client.base_url = Some(format!("http://{address}"));
+        let root = std::env::temp_dir().join("unused-quota-token");
+        client.set_token_provider(Some(TokenProvider::Web(WebTokens::new(
+            http,
+            crate::auth::StoredToken {
+                access_token: "test-only".into(),
+                expires_at: u64::MAX,
+                ..Default::default()
+            },
+            crate::credentials::Store::in_memory(crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            })
+            .lease(crate::credentials::Slot::Personal),
+            ApiSource::Personal,
+            Arc::new(|_| {}),
+        ))));
+        (client, asked, server)
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// An exhausted quota is asked about once, not once per retry, until the
+    /// time Spotify named. Other endpoints go on, and so does this one after.
+    #[tokio::test]
+    async fn an_exhausted_quota_is_left_alone_until_it_resets() {
+        let quota = r#"{"error":{"status":429,"reason":"QUOTA_EXCEEDED"}}"#;
+        let (client, asked, server) = answering(vec![
+            reply("429 Too Many Requests", "Retry-After: 2\r\n", quota),
+            reply("200 OK", "", r#"{"devices":[]}"#),
+            reply("200 OK", "", "{}"),
+        ])
+        .await;
+        for _ in 0..20 {
+            assert!(matches!(client.me().await, Err(ApiError::QuotaExhausted)));
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        client.devices().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        client.me().await.unwrap();
+        server.await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            client.quota().summary(),
+            "GET /me x2, GET /me/player/devices x1"
+        );
+    }
+
+    /// A long rate limit is not cut to 30 seconds and tried again.
+    #[tokio::test]
+    async fn a_long_rate_limit_is_not_retried_early() {
+        let (client, asked, server) = answering(vec![reply(
+            "429 Too Many Requests",
+            "Retry-After: 600\r\n",
+            "",
+        )])
+        .await;
+        for _ in 0..5 {
+            assert!(matches!(client.me().await, Err(ApiError::RateLimited)));
+        }
+        server.await.unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     #[test]
