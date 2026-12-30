@@ -28,6 +28,17 @@ const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
 const PAGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Hits to read before giving up on a match.
 const HITS: &str = "10";
+/// Words that mark a second account of an artist, such as "fakemink
+/// archive". Genius files the songs under the plain name, and its search
+/// finds nothing while the query holds the extra word.
+const ACCOUNT_WORDS: &[&str] = &[
+    "archive",
+    "archives",
+    "leaks",
+    "official",
+    "unreleased",
+    "vault",
+];
 /// Referents per page, Genius's maximum, and how many pages to read. A
 /// heavily annotated song has around a hundred.
 const REFERENTS_PER_PAGE: &str = "50";
@@ -48,7 +59,7 @@ pub(super) async fn fetch(
     cache_dir: &Path,
     query: &Query,
 ) -> Option<Lyrics> {
-    let cache_path = cache_dir.join(format!("genius-{}.json", super::cache_key(query)));
+    let cache_path = cache_dir.join(format!("genius-{}.json", cache_key(query)));
     if let Some(cached) = super::cached(&cache_path) {
         return cached;
     }
@@ -81,7 +92,7 @@ pub(super) async fn notes(
     cache_dir: &Path,
     query: &Query,
 ) -> Vec<Note> {
-    let cache_path = cache_dir.join(format!("genius-notes-{}.json", super::cache_key(query)));
+    let cache_path = cache_dir.join(format!("genius-notes-{}.json", cache_key(query)));
     if let Some(cached) = read::<Vec<Note>>(&cache_path, super::CACHE_LIFETIME) {
         return cached;
     }
@@ -106,6 +117,33 @@ pub(super) async fn notes(
     }
 }
 
+/// The artist's name without the words in `ACCOUNT_WORDS` at its end.
+/// `None` when there are none, or nothing else would be left.
+fn plain_artist(artist: &str) -> Option<String> {
+    let mut words: Vec<&str> = artist.split_whitespace().collect();
+    let all = words.len();
+    while words.len() > 1
+        && words.last().is_some_and(|last| {
+            ACCOUNT_WORDS
+                .iter()
+                .any(|word| last.eq_ignore_ascii_case(word))
+        })
+    {
+        words.pop();
+    }
+    (words.len() < all).then(|| words.join(" "))
+}
+
+/// Like the other sources' key, but an artist with a plain name gets a new
+/// one, so a miss remembered before that name was tried does not hide it.
+fn cache_key(query: &Query) -> String {
+    let key = super::cache_key(query);
+    match plain_artist(&clean_artist(&query.artist)) {
+        Some(_) => format!("{key}-plain"),
+        None => key,
+    }
+}
+
 /// The Genius song for `query`, cached so the words and the notes share one
 /// search. A miss is remembered for a week, a failure not at all.
 async fn song(
@@ -114,7 +152,7 @@ async fn song(
     cache_dir: &Path,
     query: &Query,
 ) -> Result<Option<Song>> {
-    let cache_path = cache_dir.join(format!("genius-song-{}.json", super::cache_key(query)));
+    let cache_path = cache_dir.join(format!("genius-song-{}.json", cache_key(query)));
     if let Some(cached) = read::<Option<Song>>(&cache_path, super::CACHE_LIFETIME)
         && (cached.is_some() || !super::older_than(&cache_path, super::NONE_LIFETIME))
     {
@@ -131,6 +169,22 @@ async fn search(http: &reqwest::Client, site: &str, query: &Query) -> Result<Opt
     if title.is_empty() || artist.is_empty() {
         return Ok(None);
     }
+    if let Some(song) = find(http, site, &title, &artist).await? {
+        return Ok(Some(song));
+    }
+    match plain_artist(&artist) {
+        Some(plain) => find(http, site, &title, &plain).await,
+        None => Ok(None),
+    }
+}
+
+/// One search for `title` by `artist`, and the hit that fits both.
+async fn find(
+    http: &reqwest::Client,
+    site: &str,
+    title: &str,
+    artist: &str,
+) -> Result<Option<Song>> {
     let answer: Option<SearchAnswer> = get_json(
         http,
         &format!("{site}/api/search/song"),
@@ -141,7 +195,7 @@ async fn search(http: &reqwest::Client, site: &str, query: &Query) -> Result<Opt
         "search",
     )
     .await?;
-    Ok(answer.and_then(|answer| pick(answer, &title, &artist)))
+    Ok(answer.and_then(|answer| pick(answer, title, artist)))
 }
 
 async fn words(http: &reqwest::Client, site: &str, song: &Song) -> Result<Option<Lyrics>> {
@@ -660,6 +714,60 @@ mod tests {
         let again = fetch(&http, &site, &cache, &query()).await.unwrap();
         assert_eq!(again, lyrics);
         let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[tokio::test]
+    async fn an_archive_account_is_searched_again_under_the_plain_name() {
+        let (site, server) = genius(|site| {
+            let none = r#"{"response":{"sections":[{"hits":[]}]}}"#;
+            let hits = format!(
+                r#"{{"response":{{"sections":[{{"hits":[{{"result":{{"title":"Ooh","artist_names":"fakemink (Ft. Roshina)","primary_artist":{{"name":"fakemink"}},"url":"{site}/Fakemink-ooh-lyrics"}}}}]}}]}}}}"#
+            );
+            vec![
+                ok("application/json", none),
+                ok("application/json", &hits),
+                ok("text/html", PAGE),
+            ]
+        })
+        .await;
+        let query = Query {
+            artist: "fakemink archive".into(),
+            title: "Ooh".into(),
+            album: "Album".into(),
+            duration_ms: 200_000,
+        };
+        let cache =
+            std::env::temp_dir().join(format!("spotifast-genius-plain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        // A miss remembered by an earlier version.
+        let old = cache.join(format!("genius-{}.json", super::super::cache_key(&query)));
+        super::super::store(&old, &None);
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert!(fetch(&http, &site, &cache, &query).await.is_some());
+        let paths = server.await.unwrap();
+        assert_eq!(
+            paths,
+            [
+                "/api/search/song?q=fakemink+archive+Ooh&per_page=10",
+                "/api/search/song?q=fakemink+Ooh&per_page=10",
+                "/Fakemink-ooh-lyrics",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn only_account_words_at_the_end_are_dropped() {
+        assert_eq!(
+            plain_artist("fakemink archive").as_deref(),
+            Some("fakemink")
+        );
+        assert_eq!(
+            plain_artist("Artist Unreleased Vault").as_deref(),
+            Some("Artist")
+        );
+        assert_eq!(plain_artist("Archive"), None);
+        assert_eq!(plain_artist("Official HIGE DANdism"), None);
     }
 
     #[tokio::test]
