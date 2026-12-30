@@ -912,6 +912,8 @@ pub enum Command {
     },
     /// The words of a track, from LRCLIB.
     Lyrics(Box<LyricsRequest>),
+    /// Times plain words by where the singing was heard in the song.
+    TimeLyrics(Box<TimingRequest>),
     /// The account's playlist tree, folders and all, from the session.
     Rootlist,
     /// Internal: a rootlist read completed for this signed-in session.
@@ -1031,6 +1033,14 @@ pub enum Command {
     },
 }
 
+pub struct TimingRequest {
+    pub uri: String,
+    pub lines: Vec<crate::lyrics::Line>,
+    pub heard: crate::lyrics::listen::Heard,
+    /// Keep what was heard for the next time the song plays.
+    pub save: bool,
+}
+
 pub struct LyricsRequest {
     /// The track the answer is for, so a stale one is ignored.
     pub uri: String,
@@ -1133,6 +1143,14 @@ pub enum Event {
     Lyrics {
         uri: String,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
+        /// What was heard of the song before, when its timing is estimated.
+        heard: Option<crate::lyrics::listen::Heard>,
+    },
+    /// When each line starts judging by the song's sound, or `None` when too
+    /// little of it was heard.
+    LyricsTimed {
+        uri: String,
+        times: Option<Vec<u32>>,
     },
     /// The account's playlist tree, folders and all, and which of its
     /// playlists take songs from this account.
@@ -2808,6 +2826,7 @@ impl Worker {
                     });
                 }
                 Command::Lyrics(request) => self.fetch_lyrics(*request),
+                Command::TimeLyrics(request) => self.time_lyrics(*request),
                 Command::Rootlist => self.fetch_rootlist(),
                 Command::RootlistFinished { generation, result } => {
                     self.on_rootlist_finished(generation, result);
@@ -4868,6 +4887,23 @@ impl Worker {
         self.start_album_type_lookup();
     }
 
+    fn time_lyrics(&self, request: TimingRequest) {
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        let cache_dir = self.dirs.lyrics_cache_dir();
+        tokio::task::spawn_blocking(move || {
+            if request.save {
+                crate::lyrics::listen::save(&cache_dir, &request.uri, &request.heard);
+            }
+            let times = crate::lyrics::listen::times(&request.lines, &request.heard);
+            let _ = events.send(Event::LyricsTimed {
+                uri: request.uri,
+                times,
+            });
+            waker.wake();
+        });
+    }
+
     fn fetch_lyrics(&self, request: LyricsRequest) {
         let http = self.http.client();
         let events = self.events.clone();
@@ -4898,6 +4934,23 @@ impl Worker {
                     Err(error) => Err(error.clone()),
                 },
             };
+            let mut result = result;
+            let mut heard = None;
+            if let Ok(Some(found)) = &mut result
+                && found.estimated
+            {
+                heard = crate::lyrics::listen::load(
+                    &cache_dir,
+                    &request.uri,
+                    request.query.duration_ms,
+                )
+                .await;
+                if let Some(heard) = &heard
+                    && let Some(times) = crate::lyrics::listen::times(&found.lines, heard)
+                {
+                    crate::lyrics::listen::retime(&mut found.lines, &times, 0);
+                }
+            }
             // The words show at once; Genius's notes on them follow when
             // they come, and change nothing when there are none.
             let words = match &result {
@@ -4907,6 +4960,7 @@ impl Worker {
             let _ = events.send(Event::Lyrics {
                 uri: request.uri.clone(),
                 result,
+                heard,
             });
             waker.wake();
             if let (Some(words), Ok(http)) = (words, http) {
@@ -4916,6 +4970,7 @@ impl Worker {
                     let _ = events.send(Event::Lyrics {
                         uri: request.uri,
                         result: Ok(Some(annotated)),
+                        heard: None,
                     });
                     waker.wake();
                 }

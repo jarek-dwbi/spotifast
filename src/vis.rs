@@ -24,6 +24,9 @@ const KEPT: usize = SAMPLE_RATE as usize / 2;
 pub const LAG: usize = SAMPLE_RATE as usize / 5;
 /// Samples that go into one spectrum.
 pub const FFT_SAMPLES: usize = 512;
+/// The most sound kept for whoever listens to the song itself: four seconds,
+/// several times the wait between two looks.
+const RECORDED: usize = SAMPLE_RATE as usize * 4;
 const SPECTRUM_BINS: usize = FFT_SAMPLES / 2;
 /// Samples the scope reads, one column every seventh.
 pub const SCOPE_SAMPLES: usize = 576;
@@ -55,6 +58,8 @@ const SPEC_SCALE: f32 = 0.5;
 /// child process, when one is running.
 pub struct AudioTap {
     samples: Mutex<VecDeque<f32>>,
+    /// Stereo sound for finding the singing in it, only while someone asks.
+    recording: Mutex<Option<Recording>>,
     /// The ring the MilkDrop child reads, attached while its window is open.
     #[cfg(feature = "milkdrop")]
     shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
@@ -62,6 +67,30 @@ pub struct AudioTap {
     /// the window's.
     #[cfg(feature = "milkdrop")]
     pane_shm: Mutex<Option<std::sync::Arc<crate::milkdrop::shm::Ring>>>,
+}
+
+/// Sound since the last look, and when the newest of it arrived.
+struct Recording {
+    sound: VecDeque<[f32; 2]>,
+    newest: Option<Instant>,
+}
+
+impl Recording {
+    /// Allocates nothing: a realtime thread may call it.
+    fn add(&mut self, interleaved: &[f64], gain: f32) {
+        for frame in interleaved.as_chunks::<{ NUM_CHANNELS as usize }>().0 {
+            if self.sound.len() == RECORDED {
+                self.sound.pop_front();
+            }
+            self.sound.push_back(frame.map(|v| v as f32 * gain));
+        }
+        self.newest = Some(Instant::now());
+    }
+
+    fn clear(&mut self) {
+        self.sound.clear();
+        self.newest = None;
+    }
 }
 
 impl std::fmt::Debug for AudioTap {
@@ -74,6 +103,7 @@ impl Default for AudioTap {
     fn default() -> Self {
         Self {
             samples: Mutex::new(VecDeque::with_capacity(KEPT)),
+            recording: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
             shm: Mutex::new(None),
             #[cfg(feature = "milkdrop")]
@@ -105,6 +135,9 @@ impl AudioTap {
         let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
         record_mono(&mut samples, interleaved, gain);
         drop(samples);
+        if let Some(recording) = &mut *self.recording.lock().unwrap_or_else(|p| p.into_inner()) {
+            recording.add(interleaved, gain);
+        }
         #[cfg(feature = "milkdrop")]
         {
             let rings = [
@@ -128,6 +161,11 @@ impl AudioTap {
         if let Ok(mut samples) = self.samples.try_lock() {
             record_mono(&mut samples, interleaved, gain);
         }
+        if let Ok(mut recording) = self.recording.try_lock()
+            && let Some(recording) = recording.as_mut()
+        {
+            recording.add(interleaved, gain);
+        }
         // Each lock is kept through the write: a clone of the ring here
         // could turn out to be the last, and free it on this thread.
         #[cfg(feature = "milkdrop")]
@@ -145,6 +183,11 @@ impl AudioTap {
     pub fn try_clear(&self) {
         if let Ok(mut samples) = self.samples.try_lock() {
             samples.clear();
+        }
+        if let Ok(mut recording) = self.recording.try_lock()
+            && let Some(recording) = recording.as_mut()
+        {
+            recording.clear();
         }
     }
 
@@ -170,6 +213,34 @@ impl AudioTap {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
+        if let Some(recording) = &mut *self.recording.lock().unwrap_or_else(|p| p.into_inner()) {
+            recording.clear();
+        }
+    }
+
+    /// Starts or stops keeping stereo sound for `take_recording`.
+    pub fn record(&self, wanted: bool) {
+        let recording = &mut *self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        if wanted != recording.is_some() {
+            *recording = wanted.then(|| Recording {
+                sound: VecDeque::with_capacity(RECORDED),
+                newest: None,
+            });
+        }
+    }
+
+    /// The left and right samples since the last call, at most four seconds
+    /// of them, and how long ago the newest arrived.
+    pub fn take_recording(&self) -> Option<(VecDeque<[f32; 2]>, Duration)> {
+        // Made before the lock is taken, so the sound never waits for it.
+        let empty = VecDeque::with_capacity(RECORDED);
+        let mut recording = self.recording.lock().unwrap_or_else(|p| p.into_inner());
+        let recording = recording.as_mut()?;
+        let newest = recording.newest.take()?;
+        Some((
+            std::mem::replace(&mut recording.sound, empty),
+            newest.elapsed(),
+        ))
     }
 }
 
@@ -783,6 +854,26 @@ mod tests {
                 "the old limiter delay and equalizer tail must not reach the new track"
             );
         }
+    }
+
+    #[test]
+    fn stereo_sound_is_kept_only_while_asked_for_and_never_without_end() {
+        let tap = AudioTap::new();
+        tap.push(&[0.5, -0.5], 1.0);
+        assert!(tap.take_recording().is_none());
+        tap.record(true);
+        tap.push(&[0.5, -0.25], 2.0);
+        let (sound, _) = tap.take_recording().unwrap();
+        assert_eq!(sound, [[1.0, -0.5]]);
+        assert!(tap.take_recording().is_none(), "nothing new");
+        tap.push(&vec![0.1; (RECORDED + 10) * 2], 1.0);
+        assert_eq!(tap.take_recording().unwrap().0.len(), RECORDED);
+        tap.push(&[0.5, 0.5], 1.0);
+        tap.clear();
+        assert!(tap.take_recording().is_none());
+        tap.record(false);
+        tap.push(&[0.5, 0.5], 1.0);
+        assert!(tap.take_recording().is_none());
     }
 
     #[test]

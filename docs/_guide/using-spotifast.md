@@ -881,7 +881,11 @@ beside it, or in its own tags, and the cover in its tags; otherwise lyrics come
 from LRCLIB by its artist, title, album and length. When LRCLIB has no timed
 lyrics, Spotifast asks NetEase Cloud Music, and when nobody has words, Genius.
 Words without timing follow the song by estimate, and the panel says
-**Timing is estimated**. A line with a faint underline has a Genius
+**Timing is estimated**. While such a song plays on this computer with its
+lyrics open, Spotifast listens for where the singing starts and stops and
+moves the lines to match. It remembers this, so the timing is best from the
+second time the song plays. It stays an estimate, and lines can still be early
+or late. A line with a faint underline has a Genius
 annotation: hover over it to read the explanation. The lyrics stop moving
 while you read and pick the song back up when the pointer leaves.
 Synced lyrics follow the playing line automatically. Scroll to pause following,

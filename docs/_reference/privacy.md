@@ -28,6 +28,8 @@ current release.
   folder, on a shared USB drive say, can read them.
 - **Caches.** Downloaded audio, artwork, lyrics and library metadata live in
   the cache directory and can be deleted at any time.
+  Beside the lyrics are measurements of songs whose lyrics have no timing,
+  taken from the sound while they play. They hold no audio and are never sent.
 - **Log.** `spotifast.log` records errors and diagnostics. It stays on your
   computer and never contains credentials; share it only if you choose to
   attach it to a bug report.
