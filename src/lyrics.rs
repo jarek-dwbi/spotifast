@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
 mod genius;
+pub mod listen;
 mod netease;
 
 const API: &str = "https://lrclib.net/api";

@@ -692,6 +692,8 @@ pub struct App {
     lyrics_retry_at: Option<Instant>,
     /// `Loaded(None)` when no lyrics are available.
     pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
+    /// Listens to a playing song whose lyrics carry no timing.
+    lyric_timing: Option<lyric_timing::LyricTiming>,
     /// Whether the panel follows the current line. Manual scrolling disables
     /// it until Follow is used or the track changes.
     pub lyrics_following: bool,
@@ -1424,6 +1426,7 @@ impl App {
             lyrics_retries: 0,
             lyrics_retry_at: None,
             lyrics: Loadable::NotLoaded,
+            lyric_timing: None,
             lyrics_following: true,
             lyrics_line_shown: None,
             show_devices: false,
@@ -3077,14 +3080,18 @@ impl App {
                     }
                     Err(error) => log::warn!("rootlist unavailable: {error}"),
                 },
-                Event::Lyrics { uri, result } => {
+                Event::Lyrics { uri, result, heard } => {
                     if self.lyrics_uri.as_deref() == Some(uri.as_str()) {
                         self.lyrics = match result {
-                            Ok(found) => Loadable::Loaded(found),
+                            Ok(found) => Loadable::Loaded(self.keep_lyric_timing(found)),
                             Err(error) => self.lyrics_failed(error, Instant::now()),
                         };
+                        if let Some(heard) = heard {
+                            self.remember_heard(uri, heard);
+                        }
                     }
                 }
+                Event::LyricsTimed { uri, times } => self.lyrics_timed(&uri, times),
                 Event::PlaylistCache {
                     account_id,
                     id,
@@ -4767,6 +4774,7 @@ impl App {
         }
         self.sync_skin(ctx);
         self.retry_lyrics_when_due(Instant::now());
+        self.listen_for_lyrics();
         if let Some(at) = self.lyrics_retry_at {
             ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
         }
@@ -15805,6 +15813,7 @@ fn cover_error(locale: Locale, error: &crate::api::client::ApiError) -> String {
     }
 }
 
+mod lyric_timing;
 mod radio;
 
 /// How long until a song at `position_ms` reaches its next whole second,
@@ -28058,6 +28067,66 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::Fullscreen(false))
         );
+    }
+
+    #[test]
+    fn untimed_lyrics_are_timed_by_listening_only_while_they_are_open() {
+        let uri = "spotify:track:untimed";
+        let line = |at_ms, note: Option<&str>| crate::lyrics::Line {
+            at_ms: Some(at_ms),
+            text: "A line".into(),
+            note: note.map(str::to_string),
+        };
+        let lyrics = |note| crate::lyrics::Lyrics {
+            lines: vec![line(10_000, note), line(20_000, None)],
+            synced: true,
+            instrumental: false,
+            estimated: true,
+        };
+        let starts = |app: &App| -> Vec<u32> {
+            let lyrics = app.lyrics.get().unwrap().as_ref().unwrap();
+            lyrics.lines.iter().filter_map(|line| line.at_ms).collect()
+        };
+        let mut app = headless_app();
+        app.local.playback = Playback::Playing;
+        app.local.position_ms = 1_000;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: uri.into(),
+            duration_ms: 60_000,
+            ..Default::default()
+        });
+        app.show_lyrics_panel = true;
+        app.lyrics_uri = Some(uri.into());
+        app.lyrics = Loadable::Loaded(Some(lyrics(None)));
+        let recording = |app: &App| {
+            app.winamp.tap.push(&[0.1; 64], 1.0);
+            app.winamp.tap.take_recording().is_some()
+        };
+        assert!(!recording(&app));
+        app.listen_for_lyrics();
+        assert!(recording(&app));
+
+        app.lyrics_timed("spotify:track:another", Some(vec![1, 2]));
+        assert_eq!(starts(&app), [10_000, 20_000]);
+        app.lyrics_timed(uri, None);
+        assert_eq!(starts(&app), [10_000, 20_000], "too little heard");
+        app.lyrics_timed(uri, Some(vec![15_000, 30_000]));
+        assert_eq!(starts(&app), [15_000, 30_000]);
+        // Genius's notes come later, on the words as first estimated.
+        let noted = app.keep_lyric_timing(Some(lyrics(Some("A note")))).unwrap();
+        assert_eq!(noted.lines[0].at_ms, Some(15_000));
+        assert_eq!(noted.lines[0].note.as_deref(), Some("A note"));
+
+        app.show_lyrics_panel = false;
+        app.listen_for_lyrics();
+        assert!(!recording(&app));
+        // Lyrics with a transcription's times need no listening.
+        app.show_lyrics_panel = true;
+        if let Loadable::Loaded(Some(lyrics)) = &mut app.lyrics {
+            lyrics.estimated = false;
+        }
+        app.listen_for_lyrics();
+        assert!(!recording(&app));
     }
 
     fn headless_app() -> App {
