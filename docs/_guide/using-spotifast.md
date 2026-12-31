@@ -848,7 +848,10 @@ An artist's page shows a **Liked Songs** row under the Play button when you
 have liked songs by them: "You've liked 12 songs by …". Choose it to see just
 those songs, in Liked Songs' order, with Play, Shuffle and a filter; Play
 plays only them. The row counts the Liked Songs Spotifast has loaded so far
-and says "or more" until it has all of them. Opening the list loads the rest
+and says "or more" until it has all of them. While none of the loaded songs
+are by the artist and more are still unread, it says "See your liked songs
+by …" instead, and it goes away only once the whole list is known to hold
+none. Opening the list loads the rest
 of Liked Songs once, as sorting Liked Songs does, and keeps it for next time.
 
 ## Profiles

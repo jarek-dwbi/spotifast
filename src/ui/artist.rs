@@ -543,17 +543,22 @@ fn liked_count(app: &App, ui: &egui::Ui, artist_id: &str) -> usize {
 }
 
 /// Spotify's "Liked Songs" row on an artist page: how many of the artist's
-/// songs you liked, opening just those. Hidden when there are none.
+/// songs you liked, opening just those. Hidden only when the whole list is
+/// known to hold none: until then the row is the way to look, and opening it
+/// reads the rest, so visiting an artist costs Spotify nothing.
 fn liked_songs_row(app: &mut App, ui: &mut egui::Ui, artist: &Artist) {
     let count = liked_count(app, ui, &artist.id);
-    if count == 0 {
+    let complete = app.library.liked.is_complete();
+    if count == 0 && complete {
         return;
     }
     let palette = app.palette;
     let locale = app.locale;
-    let complete = app.library.liked.is_complete();
     let shown = u32::try_from(count).unwrap_or(u32::MAX);
-    let detail = if complete {
+    let detail = if count == 0 {
+        // Translators: {artist} is a name. Liked Songs is not all loaded yet.
+        gettext(locale, "See your liked songs by {artist}")
+    } else if complete {
         ngettext(
             locale,
             // Translators: {count} is a number of songs, {artist} a name.

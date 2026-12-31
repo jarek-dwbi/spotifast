@@ -8141,6 +8141,43 @@ mod tests {
         }
     }
 
+    /// Liked Songs not being all loaded is no proof that none of them is by
+    /// the artist, so their page keeps the way in until it is.
+    #[test]
+    fn an_artist_page_offers_liked_songs_until_none_are_known_to_be_theirs() {
+        let (ctx, mut app) = accessible_app("artist-liked-partial");
+        app.open(Page::Artist("art0".into()));
+        app.library.liked.items.clear();
+        app.library.liked.revision += 1;
+        app.library.liked.loaded_once = true;
+        app.library.liked.next_offset = Some(50);
+        let name = app.artist_pages["art0"]
+            .artist
+            .get()
+            .expect("demo artist")
+            .name
+            .clone();
+        let label = format!("See your liked songs by {name}");
+        let _ = accessible_frame_height(&ctx, &mut app, vec![], 1200.0);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], 1200.0);
+        let row = accessible_node(&tree, &label, egui::accesskit::Role::Button);
+        let click = accessible_action(row, egui::accesskit::Action::Click, None);
+        let _ = accessible_frame_height(&ctx, &mut app, vec![click], 1200.0);
+        assert_eq!(app.page(), &Page::LikedByArtist("art0".into()));
+
+        app.open(Page::Artist("art0".into()));
+        app.library.liked.next_offset = None;
+        let _ = accessible_frame_height(&ctx, &mut app, vec![], 1200.0);
+        let tree = accessible_frame_height(&ctx, &mut app, vec![], 1200.0);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some(label.as_str()))
+        );
+        app.backend.shutdown();
+    }
+
     #[test]
     fn home_liked_songs_tile_keeps_its_primary_click_only() {
         let (ctx, mut app) = accessible_app("home-liked-tile");
